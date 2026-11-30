@@ -7,7 +7,9 @@
      and create a regular table with a temporary name instead #}
   create table
     {{ relation }}
-  {%- set contract = render_contract_columns_and_reproject_sql(sql) -%}
+  {#- Already validated by the materialization; re-parsed to get the typed value. -#}
+  {%- set watermark = adapter.parse_watermark(config.get('watermark'), config) -%}
+  {%- set contract = render_contract_columns_and_reproject_sql(sql, watermark) -%}
   {{ contract.ddl }}
   {%- set sql = contract.sql %}
   {{ get_distributed_by_clause() }}

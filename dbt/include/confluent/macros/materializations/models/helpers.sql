@@ -36,7 +36,38 @@
   {%- endif -%}
 {% endmacro %}
 
-{% macro render_contract_columns_and_reproject_sql(sql) %}
+{% macro render_columns_and_constraints(watermark=none) %}
+  {# dbt's get_table_columns_and_constraints(), plus a `WATERMARK FOR ...` entry
+     as the last item of the column block if `watermark` (from adapter.parse_watermark)
+     is given. #}
+  {%- set columns_ddl = get_table_columns_and_constraints() -%}
+  {%- if watermark is not none -%}
+    {{ adapter.append_watermark(columns_ddl, watermark) }}
+  {%- else -%}
+    {{ columns_ddl }}
+  {%- endif -%}
+{% endmacro %}
+
+
+{% macro apply_watermark(relation, watermark) %}
+  {# Set an existing `relation`'s watermark to `watermark` (from
+     adapter.parse_watermark); no-op when none is configured. Called on every
+     run over an existing table, rather than comparing against what the table
+     reports: Flink reprints the expression, so a comparison can't be exact.
+     Re-applying is harmless -- verified against a running INSERT into the table
+     (same statement, still writing rows).
+
+     MODIFY is the only form that works: every table already has a
+     system-provided watermark, so `ADD WATERMARK` is always rejected. #}
+  {% if execute and watermark is not none %}
+    {% call statement('apply_watermark', execution_mode="streaming_ddl", hidden=True) -%}
+      ALTER TABLE {{ relation }} MODIFY {{ watermark.render() }}
+    {%- endcall %}
+  {% endif %}
+{% endmacro %}
+
+
+{% macro render_contract_columns_and_reproject_sql(sql, watermark=none) %}
   {# When the model has an enforced contract, returns
        {'ddl': <column-definition + constraints block DDL text>,
         'sql': sql, re-projected to select columns in schema.yml's declared
@@ -55,11 +86,13 @@
      #84 review). #}
   {%- set contract_config = config.get('contract') -%}
   {%- if not contract_config.enforced -%}
-    {{ return({'ddl': '', 'sql': sql}) }}
+    {#- No declared columns: a watermark is the whole column block. -#}
+    {%- set ddl = adapter.append_watermark('', watermark) if watermark is not none else '' -%}
+    {{ return({'ddl': ddl, 'sql': sql}) }}
   {%- endif -%}
   {%- set ddl -%}
     {{ get_assert_columns_equivalent(sql) }}
-    {{ get_table_columns_and_constraints() }}
+    {{ render_columns_and_constraints(watermark) }}
   {%- endset -%}
   {{ return({'ddl': ddl, 'sql': get_select_subquery(sql)}) }}
 {% endmacro %}
