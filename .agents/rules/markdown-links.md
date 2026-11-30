@@ -9,7 +9,10 @@ Rules for references between the repo's documents (`README.md`, `MATERIALIZATION
      `See MATERIALIZATIONS.md#schema-drift-detection` renders as plain text.
   2. Prefer a link to the specific section over a link to the whole file, e.g.
      `[MATERIALIZATIONS.md#schema-drift-detection](MATERIALIZATIONS.md#schema-drift-detection)`.
-  3. Paths are relative to the file containing the link, not the repo root.
+  3. Paths are relative to the file containing the link, not the repo root, **except in towncrier fragments**
+     (`changes/*.md`): their text is inserted into the root-level `CHANGELOG.md`, so fragment links are written
+     relative to the repo root (`[MATERIALIZATIONS.md#function](MATERIALIZATIONS.md#function)`, never
+     `../MATERIALIZATIONS.md#function`, which would point outside the repository once rendered in the changelog).
   4. Links that point at the section by name (`see the "Foo" section in X.md`) must still include the link, and the
      named heading must still exist. Renaming or removing a heading means updating every link and mention of it.
   5. Mentions inside code spans or fenced code blocks never render as links. That is fine for file names used as
@@ -26,7 +29,8 @@ Rules for references between the repo's documents (`README.md`, `MATERIALIZATION
 ## The changelog is generated
   1. `CHANGELOG.md` is compiled by towncrier from fragments in `changes/`. A fix to a changelog entry for an
      unreleased change belongs in its fragment; edit `CHANGELOG.md` directly only for already-released entries.
-  2. Changelog fragments are held to the same link rules as any other document.
+  2. Changelog fragments follow the same link rules as any other document, with the path exception above: they are
+     resolved as if they were already in the root-level `CHANGELOG.md`.
 
 ## Checking before raising a pull request
   1. Before raising a PR, search every changed `.md` file and every added `changes/` fragment for bare references to
