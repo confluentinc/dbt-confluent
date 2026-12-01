@@ -22,6 +22,7 @@
 - [Common Mechanics](#common-mechanics)
   - [Schema Drift Detection](#schema-drift-detection)
   - [Deterministic Statement Names](#deterministic-statement-names)
+  - [Hooks](#hooks)
 
 ## Introduction
 
@@ -1197,3 +1198,22 @@ On `--full-refresh`, the adapter deletes existing statements before dropping and
 For `streaming_table`, the adapter additionally checks the long-running INSERT statement on every re-run. If the statement is missing (e.g. the process crashed between DDL and DML, or the statement was deleted externally) or in a terminal phase (`COMPLETED`, `STOPPED`, `FAILED`, `DELETED`), `dbt run` resubmits **only the INSERT** under the same deterministic name. The table and its topic state are preserved, and no `--full-refresh` is required. A `RUNNING` statement, in-flight transitions (`PENDING`, `STOPPING`, `DELETING`), and `DEGRADED` are treated as healthy: the adapter does not interrupt them.
 
 For `streaming_source`, automatic recovery is **not** supported: the CREATE statement also attaches the connector, and Flink does not allow re-attaching a connector to an existing table. If the connector statement is dead, run with `--full-refresh` (which drops and recreates the table). Tracked as a follow-up.
+
+### Hooks
+
+[`pre_hook` and `post_hook`](https://docs.getdbt.com/reference/resource-configs/pre-hook-post-hook) run for every model-building materialization ([`materialized_table`](#materialized-table), [`streaming_table`](#streaming-table), [`streaming_source`](#streaming-source), [`table`](#table), [`view`](#view), [`function`](#function)) and for seeds. [`ephemeral`](#ephemeral) and tests run none, as in dbt.
+
+Hooks run on every path, including when a run skips the model because nothing needs doing (an existing `table`, `streaming_table` or `streaming_source` with a matching schema, or a `function` that is unchanged). So a `post_hook` can be relied on to run after each run of the model, whether or not it was rebuilt.
+
+The four phases run in dbt's order:
+
+1. `pre_hook`s with `transaction: false`
+2. `pre_hook`s (the default, `transaction: true`)
+3. the model is built (or skipped)
+4. `post_hook`s with `transaction: true`, then `post_hook`s with `transaction: false`
+
+Flink SQL has no transactions, so `transaction` only selects the phase a hook runs in. dbt's `commit;` before the `transaction: false` hooks does nothing, and those hooks run as ordinary statements.
+
+As in dbt, a model that fails stops there: its remaining hooks, including its `post_hook`s, don't run. A `materialized_table` that can't be built because a regular table or view already exists under its name (see [Switching Materializations](#materialized-table-switching-materializations)) fails before running any hook. Under `--full-refresh`, every `pre_hook` of a model runs before its existing table is dropped, so a hook can still see what is about to be replaced.
+
+For a `table`, `streaming_table`, `streaming_source` or `function`, config validation and the lookup of the existing relation (or function) happen before the first hook, so a `pre_hook` can't create something they need.

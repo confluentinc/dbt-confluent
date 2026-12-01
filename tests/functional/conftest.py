@@ -5,6 +5,7 @@ from textwrap import dedent
 import pytest
 from dbt_common.events.event_manager_client import cleanup_event_logger
 
+from dbt.adapters.confluent.connections import ConfluentConnectionManager
 from dbt.deprecations import reset_deprecations
 from dbt.events.logging import setup_event_logger
 from dbt.tests.fixtures.project import TestProjInfo
@@ -203,3 +204,17 @@ def skip_unless_oauth_tests_enabled() -> None:
     fixture that must not run before the gate) in every OAuth test."""
     if not os.getenv("RUN_OAUTH_TESTS"):
         pytest.skip("OAuth tests open a browser to sign in; set RUN_OAUTH_TESTS=1 to run them")
+
+
+@pytest.fixture
+def submitted_sql(monkeypatch):
+    """The SQL of every statement submitted to Flink during the test, in order."""
+    submitted: list[str] = []
+    real = ConfluentConnectionManager.add_query
+
+    def recording(self, sql, *args, **kwargs):
+        submitted.append(sql)
+        return real(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(ConfluentConnectionManager, "add_query", recording)
+    return submitted

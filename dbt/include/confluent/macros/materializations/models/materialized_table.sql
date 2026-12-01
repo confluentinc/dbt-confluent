@@ -20,35 +20,37 @@
   {%- set target_relation = this.incorporate(type=this.Table) %}
   {%- set with_options = config.get('with', {}) -%}
 
-  {{ run_hooks(pre_hooks, inside_transaction=False) }}
+  {%- set existing_kind = adapter.get_relation_kind(existing_relation) if existing_relation else none -%}
 
   {# Switch guard: the server cannot convert an existing regular table/view
-     into an MT (CREATE OR ALTER fails confusingly), so fail with guidance —
-     or, under --full-refresh, drop the regular relation and its statements
-     first. 'absent' (dropped externally since the cache was built) falls
-     through to a plain create. #}
-  {%- if existing_relation -%}
-    {%- set existing_kind = adapter.get_relation_kind(existing_relation) -%}
-    {%- if existing_kind == 'regular' -%}
-      {%- if should_full_refresh() -%}
-        {{ delete_statement_if_exists(get_statement_name()) }}
-        {{ delete_statement_if_exists(get_statement_name('-ddl')) }}
-        {{ disable_old_tableflow_before_drop(existing_relation) }}
-        {{ drop_relation_if_exists(existing_relation) }}
-      {%- else -%}
-        {% set msg %}
+     into an MT (CREATE OR ALTER fails confusingly), so fail with guidance,
+     unless --full-refresh, which drops the regular relation below. A pure
+     check, so it comes before any hook: a model that is going to fail
+     shouldn't run its hooks first. 'absent' (dropped externally since the
+     cache was built) falls through to a plain create. #}
+  {%- if existing_kind == 'regular' and not should_full_refresh() -%}
+    {% set msg %}
 Model '{{ this.identifier }}' already exists as a regular table or view, which cannot be converted to a materialized table.
 Run with --full-refresh to drop it and recreate it as a materialized table (for tables this permanently deletes the backing Kafka topic and its data).
-        {% endset %}
-        {% do exceptions.raise_compiler_error(msg) %}
-      {%- endif -%}
-    {%- elif existing_kind == 'materialized_table' and should_full_refresh() -%}
-      {{ disable_old_tableflow_before_drop(existing_relation) }}
-      {% do adapter.drop_materialized_table(existing_relation) %}
-    {%- endif -%}
+    {% endset %}
+    {% do exceptions.raise_compiler_error(msg) %}
   {%- endif -%}
 
+  {{ run_hooks(pre_hooks, inside_transaction=False) }}
+
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
+
+  {# --full-refresh: drop what is there (statements first), after both pre-hook
+     phases, so a pre-hook can still see the relation it is about to replace. #}
+  {%- if existing_kind == 'regular' -%}
+    {{ delete_statement_if_exists(get_statement_name()) }}
+    {{ delete_statement_if_exists(get_statement_name('-ddl')) }}
+    {{ disable_old_tableflow_before_drop(existing_relation) }}
+    {{ drop_relation_if_exists(existing_relation) }}
+  {%- elif existing_kind == 'materialized_table' and should_full_refresh() -%}
+    {{ disable_old_tableflow_before_drop(existing_relation) }}
+    {% do adapter.drop_materialized_table(existing_relation) %}
+  {%- endif -%}
 
   {# CREATE OR ALTER re-asserts the definition every run: the server no-ops
      an unchanged definition and evolves a changed one in place — discarding
