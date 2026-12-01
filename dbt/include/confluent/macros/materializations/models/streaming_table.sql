@@ -8,6 +8,7 @@
      validates it for real when it actually applies the config. #}
   {% do validate_materialization_config() %}
   {%- do adapter.validate_distributed_by_config(config.get('distributed_by')) -%}
+  {%- set watermark = adapter.parse_watermark(config.get('watermark'), config) -%}
 
   -- Check if the relation exists already, and precreate the target_relation
   {%- set existing_relation = load_cached_relation(this) -%}
@@ -30,6 +31,7 @@
   {% if action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
     {% call noop_statement('main', 'SKIP') %}{% endcall %}
+    {{ apply_watermark(target_relation, watermark) }}
     {{ ensure_tableflow_config(target_relation) }}
     {{ run_hooks(post_hooks, inside_transaction=False) }}
     {{ return({'relations': [target_relation]}) }}
@@ -48,15 +50,17 @@
 
   {% if action != 'restart' %}
     -- Create the table (transient DDL — gets '-ddl' suffix). On 'restart'
-    -- the table is intact and the schema matches, so we skip the DDL and
-    -- only re-submit the long-running INSERT below.
+    -- the table is intact and the schema matches, so we skip the DDL (only
+    -- applying the watermark) and re-submit the long-running INSERT below.
     {% call statement('ddl', execution_mode="streaming_ddl",
                       statement_name=get_statement_name('-ddl')) -%}
       create table {{ target_relation }}
-      {{ get_table_columns_and_constraints() }}
+      {{ render_columns_and_constraints(watermark) }}
       {{ get_distributed_by_clause() }}
       {{ render_with_options(with_options) }}
     {%- endcall -%}
+  {% else %}
+    {{ apply_watermark(target_relation, watermark) }}
   {% endif %}
 
   -- Long-running INSERT — registered as 'main' so its compiled SQL is the
