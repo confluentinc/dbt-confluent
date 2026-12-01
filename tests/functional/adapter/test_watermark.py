@@ -182,8 +182,7 @@ class _WatermarkedWindowTests(_WatermarkFixtures):
         assert sum(row[2] for row in windows) <= ROW_COUNT
 
         # The watermark is on the upstream table itself (not only inferred): the server reports it.
-        kind = "MATERIALIZED TABLE" if self.MT_MATERIALIZATION == "materialized_table" else "TABLE"
-        ddl = project.run_sql(f"SHOW CREATE {kind} {physical_name(self.MT)}", fetch="all")[0][0]
+        ddl = _show_create(project, self.MT_MATERIALIZATION, self.MT)
         assert f"WATERMARK FOR `{EVENT_TIME_COLUMN}`" in ddl
 
 
@@ -215,6 +214,26 @@ class TestWatermarkOnTable(_WatermarkedWindowTests):
     MT_MATERIALIZATION = "table"
 
 
+class TestWatermarkOnTableWithContract(_WatermarkedWindowTests):
+    """A `table` with an enforced contract declares its columns alongside the watermark."""
+
+    NAME = "wmtablec"
+    SRC = "src_wmtablec"
+    MT = "tbl_wmtablec"
+    WINDOWED = "win_wmtablec"
+    MT_MATERIALIZATION = "table"
+
+
+class TestWatermarkOnStreamingTable(_WatermarkedWindowTests):
+    """A `streaming_table` (always contract-enforced) gets the watermark in its `CREATE TABLE`."""
+
+    NAME = "wmstreaming"
+    SRC = "src_wmstreaming"
+    MT = "st_wmstreaming"
+    WINDOWED = "win_wmstreaming"
+    MT_MATERIALIZATION = "streaming_table"
+
+
 class TestWithoutWatermarkWindowsAreRejected(_WatermarkFixtures):
     """Control: identical to the class above except for the absent `watermark` config."""
 
@@ -233,6 +252,34 @@ class TestWithoutWatermarkWindowsAreRejected(_WatermarkFixtures):
         results = run_dbt(["run", "--select", self.WINDOWED], expect_pass=False)
         assert results[0].status.name == "Error"
         assert "time attribute" in results[0].message
+
+
+# Unbounded, so a model's INSERT/query keeps running and a re-run takes the skip path.
+UNBOUNDED_SOURCE = f"""
+{{{{ config(
+    materialized='streaming_source',
+    connector='faker',
+    with={{
+        'rows-per-second': '5',
+        'changelog.mode': 'append',
+        'fields.{EVENT_TIME_COLUMN}.expression': "#{{date.past '60','SECONDS'}}",
+    }}
+) }}}}
+order_id BIGINT,
+{EVENT_TIME_COLUMN} TIMESTAMP(3)
+"""
+
+
+def _show_create(project, materialization, name):
+    kind = "MATERIALIZED TABLE" if materialization == "materialized_table" else "TABLE"
+    return project.run_sql(f"SHOW CREATE {kind} {physical_name(name)}", fetch="all")[0][0]
+
+
+def _watermark_config(seconds):
+    return (
+        f"watermark={{'column': '{EVENT_TIME_COLUMN}', "
+        f"'expression': \"{EVENT_TIME_COLUMN} - {_delay_clause(seconds)}\"}}"
+    )
 
 
 def _watermark_expression(project, name):
@@ -262,12 +309,7 @@ class TestWatermarkChangeAppliedInPlaceOnTable(ConfluentFixtures):
 
     @staticmethod
     def _model(seconds, on_schema_drift="fail"):
-        watermark = (
-            f"watermark={{'column': '{EVENT_TIME_COLUMN}', "
-            f"'expression': \"{EVENT_TIME_COLUMN} - {_delay_clause(seconds)}\"}}"
-            if seconds
-            else ""
-        )
+        watermark = _watermark_config(seconds) if seconds else ""
         return f"""
 {{{{ config(materialized='table', on_schema_drift='{on_schema_drift}', {watermark}) }}}}
 select 1 as order_id, cast('2024-01-01 00:00:00' as timestamp(3)) as {EVENT_TIME_COLUMN}
@@ -326,29 +368,13 @@ class TestWatermarkChangeAppliedInPlaceOnStreamingTable(ConfluentFixtures):
     SKIP_PATH_SECONDS = 30
     RESTART_PATH_SECONDS = 60
 
-    # Unbounded, so the table's INSERT keeps running and a re-run takes the skip path.
-    SOURCE = f"""
-{{{{ config(
-    materialized='streaming_source',
-    connector='faker',
-    with={{
-        'rows-per-second': '5',
-        'changelog.mode': 'append',
-        'fields.{EVENT_TIME_COLUMN}.expression': "#{{date.past '60','SECONDS'}}",
-    }}
-) }}}}
-order_id BIGINT,
-{EVENT_TIME_COLUMN} TIMESTAMP(3)
-"""
-
     @staticmethod
     def _model(src, seconds):
         return f"""
 {{{{ config(
     materialized='streaming_table',
     contract={{'enforced': true}},
-    watermark={{'column': '{EVENT_TIME_COLUMN}',
-                'expression': "{EVENT_TIME_COLUMN} - {_delay_clause(seconds)}"}},
+    {_watermark_config(seconds)},
 ) }}}}
 select order_id, {EVENT_TIME_COLUMN} from {{{{ ref('{src}') }}}}
 """
@@ -372,7 +398,7 @@ models:
     @pytest.fixture(scope="class")
     def models(self):
         return {
-            f"{self.SRC}.sql": self.SOURCE,
+            f"{self.SRC}.sql": UNBOUNDED_SOURCE,
             f"{self.MODEL}.sql": self._model(self.SRC, self.BASELINE_SECONDS),
             "models.yml": self.YML,
         }
@@ -405,3 +431,48 @@ models:
         assert _delay_clause(self.RESTART_PATH_SECONDS) in _watermark_expression(
             project, self.MODEL
         )
+
+
+class TestWatermarkChangeAppliedInPlaceOnMaterializedTable(ConfluentFixtures):
+    """A `materialized_table`'s changed watermark is part of the definition `CREATE OR ALTER`
+    reconciles, so it takes effect on the next run without --full-refresh."""
+
+    NAME = "wmmtinplace"
+    SRC = "src_wmmtinplace"
+    MODEL = "mt_wmmtinplace"
+    BASELINE_SECONDS = 5
+    CHANGED_SECONDS = 30
+
+    @staticmethod
+    def _model(src, seconds):
+        return f"""
+{{{{ config(materialized='materialized_table', {_watermark_config(seconds)}) }}}}
+select order_id, {EVENT_TIME_COLUMN} from {{{{ ref('{src}') }}}}
+"""
+
+    @pytest.fixture(scope="class")
+    def project_config_update(self, unique_schema):
+        # Not the base fixture's config: its `+full_refresh: True` would rebuild on every run.
+        # `name` stays, since statement names are derived from the project name.
+        return {"name": self.NAME, "models": {"+schema": unique_schema}}
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            f"{self.SRC}.sql": UNBOUNDED_SOURCE,
+            f"{self.MODEL}.sql": self._model(self.SRC, self.BASELINE_SECONDS),
+        }
+
+    def test_changed_watermark_is_applied_without_full_refresh(self, project):
+        run_dbt(["run"])
+        ddl = _show_create(project, "materialized_table", self.MODEL)
+        assert _delay_clause(self.BASELINE_SECONDS) in ddl
+
+        set_model_file(
+            project,
+            relation(project, self.MODEL),
+            self._model(self.SRC, self.CHANGED_SECONDS),
+        )
+        run_dbt(["run", "--select", self.MODEL])
+        ddl = _show_create(project, "materialized_table", self.MODEL)
+        assert _delay_clause(self.CHANGED_SECONDS) in ddl
