@@ -25,19 +25,19 @@
   -- any assumption from the framework
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
+  -- Every phase runs on the skip path too, so hooks fire whether or not the
+  -- model was rebuilt (and even though our transactions are noop). Both pre
+  -- phases come before decide_action, which drops the existing relation on
+  -- --full-refresh, so a pre-hook can still see what is about to be replaced.
+  {{ run_hooks(pre_hooks, inside_transaction=True) }}
+
   -- TODO: Support altering table options without full refresh (ALTER TABLE ... SET).
   {% set action = decide_action(existing_relation, recoverable=true) %}
+
   {% if action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
     {% call noop_statement('main', 'SKIP') %}{% endcall %}
-    {{ ensure_tableflow_config(target_relation) }}
-    {{ run_hooks(post_hooks, inside_transaction=False) }}
-    {{ return({'relations': [target_relation]}) }}
-  {% endif %}
-
-  -- See comment above about calling hooks
-  {{ run_hooks(pre_hooks, inside_transaction=True) }}
-
+  {% else %}
   {# dbt's contract check: the SELECT must return the yml `columns` by name,
      count and type. It runs on 'restart' too, not just before the DDL: the
      INSERT below names only the yml columns, and the drift check compares
@@ -73,15 +73,19 @@
     {{ get_select_subquery(sql) }}
   {%- endcall -%}
 
-  {# The table exists by this point either way -- freshly created just now
-     (action == 'create'), or already there and intact (action == 'restart',
-     which skips the DDL above but never the table itself). One check
-     covers both. Called after the data-producing INSERT, matching every
-     other materialization -- no reason for this one to differ. #}
+  {% endif %}
+
+  {# The table exists by this point on every path -- freshly created just now
+     (action == 'create'), already there and intact (action == 'restart',
+     which skips the DDL above but never the table itself), or skipped. One
+     check covers all of them. Called after the data-producing INSERT,
+     matching every other materialization -- no reason for this one to
+     differ. #}
   {{ ensure_tableflow_config(target_relation) }}
 
-  -- See comment above, calling hooks even if our transactions are noop.
-  {% do persist_docs(target_relation, model) %}
+  {% if action != 'skip' %}
+    {% do persist_docs(target_relation, model) %}
+  {% endif %}
   {{ run_hooks(post_hooks, inside_transaction=True) }}
   {{ adapter.commit() }}
   {{ run_hooks(post_hooks, inside_transaction=False) }}
