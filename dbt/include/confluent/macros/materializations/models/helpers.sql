@@ -248,24 +248,47 @@ WITH (
                   isn't running current_sql. Schema first, so a column change (which changes the
                   SQL too) keeps its more specific error. Not in --empty or --sample runs: they
                   rewrite each ref()/source() in the compiled SQL, so it can't be compared.
+                  A skipped model also gets dbt's contract check (the build path runs its own),
+                  after the schema check and before the logic check.
        'ignore' — no check, except the restart path still needs a columns-only check (benign
                   options/distribution drift is fine, but a column mismatch would make the
                   re-submitted INSERT fail at Flink, or write NULL into a table column the model
-                  no longer selects). No logic check.
+                  no longer selects). No logic check. A skipped model still gets the contract
+                  check.
      Validated here, the single place on_schema_drift is consumed. #}
   {% set on_schema_drift = config.get('on_schema_drift', 'fail') %}
   {% if on_schema_drift == 'fail' %}
     {{ check_for_schema_drift(existing_relation, has_select_query) }}
+    {% if not restart %}
+      {{ _assert_select_matches_contract(has_select_query) }}
+    {% endif %}
     {% if inspected and current_sql is not none and not flags.EMPTY and not invocation_args_dict.get('sample') %}
       {% do adapter.check_logic_drift(existing_relation, get_statement_name(), inspected.sql, current_sql) %}
     {% endif %}
   {% elif on_schema_drift == 'ignore' %}
     {% if restart %}
       {{ check_for_schema_drift(existing_relation, has_select_query, enforce='columns') }}
+    {% else %}
+      {{ _assert_select_matches_contract(has_select_query) }}
     {% endif %}
   {% else %}
     {% set msg = "Invalid value for on_schema_drift ('%s'). Expected 'ignore' or 'fail'." % on_schema_drift %}
     {% do exceptions.raise_compiler_error(msg) %}
+  {% endif %}
+{% endmacro %}
+
+
+{% macro _assert_select_matches_contract(has_select_query) %}
+  {# dbt's contract check, for a model that is being skipped. A model that is built runs it in its
+     own DDL (see render_contract_columns_and_reproject_sql, and streaming_table.sql, which also
+     runs it on 'restart'). A skipped one builds nothing, and the drift check compares the table
+     with the yml, not the SELECT, so without this a SELECT that no longer returns the yml's
+     columns would pass unnoticed. Only a model built from yml columns has a contract to check;
+     any other model's SELECT is what the drift check compares. Runs whatever on_schema_drift is,
+     as the contract is always enforced when a model is built. #}
+  {% if has_select_query
+        and (config.get('materialized') == 'streaming_table' or config.get('contract').enforced) %}
+    {% do get_assert_columns_equivalent(sql) %}
   {% endif %}
 {% endmacro %}
 
