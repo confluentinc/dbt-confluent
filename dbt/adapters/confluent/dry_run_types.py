@@ -1,9 +1,11 @@
 """Compare and display the column types a Flink `sql.dry-run` reports.
 
-The schema drift check dry-runs both the model's SELECT and `SELECT * FROM` the existing table,
-and compares the two result schemas as confluent-sql `ColumnTypeDefinition`s. A stored table's
-dry-run schema matches the SELECT it was created from, except for two differences, plus a third
-for a table built from yml columns:
+The schema drift check dry-runs both the SQL that stands for the table's columns and
+`SELECT * FROM` the existing table, and compares the two result schemas as confluent-sql
+`ColumnTypeDefinition`s. For a table built from yml columns (a `streaming_table`, or a `table` with
+an enforced contract) that SQL is the yml's columns, as `SELECT CAST(NULL AS <data_type>) AS <name>,
+...`; for any other table it's the model's SELECT. A stored table's dry-run schema matches the SQL
+it was created from, except for two differences, plus a third for a table built from yml columns:
 
 - Top-level nullability, which `fitted_type` takes from the table; its docstring says why.
   Nullability inside an ARRAY, MULTISET, MAP or ROW is kept.
@@ -14,7 +16,9 @@ for a table built from yml columns:
   other key or element must match exactly, nullability included.
 - On a table built from yml columns, a top-level CHAR(n) or BINARY(n), the type Flink gives a
   string or binary literal, where the yml declared STRING or BYTES. The table stores the yml's
-  type.
+  type. The yml dry-run now supplies the expected types of such a table, so both sides are Flink's
+  own types for the yml's and this difference no longer arises there; `fitted_type` still allows
+  for it.
 
 `fitted_type` is what the drift check calls for each column; it allows for all three.
 
@@ -51,8 +55,9 @@ def fitted_type(
     expected_type: ColumnTypeDefinition,
     built_from_yml: bool = False,
 ) -> ColumnTypeDefinition:
-    """Return expected_type, the model's column type from its SELECT dry-run, with the parts the
-    drift check lets differ taken from existing_type, the existing table's type for the same
+    """Return expected_type, the column type from the dry-run of the SQL that stands for the table's
+    columns (the model's SELECT, or the yml's columns for a table built from yml), with the parts
+    the drift check lets differ taken from existing_type, the existing table's type for the same
     column. The column has drifted if the result isn't equal to existing_type, and the drift
     message shows the result as the expected type, so it only shows differences that count. The
     inputs aren't modified.
