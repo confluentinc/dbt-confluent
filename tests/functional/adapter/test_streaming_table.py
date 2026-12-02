@@ -714,10 +714,9 @@ class TestInsertWritesByName:
             write_file(BY_NAME_MODELS_YML, *yml_path)
 
     def test_restart_fails_when_yml_drops_a_selected_column(self, project):
-        """The yml drops tag, but the SELECT and the table still have it, so the drift check
-        (SELECT vs table) passes, even its columns-only form under 'ignore'. An INSERT naming only
-        the yml columns would fill tag with NULL, so dbt's contract check, which now runs on
-        restart too, fails the model instead."""
+        """The yml drops tag, but the table still has it, so the drift check (the yml's columns vs
+        the table), even its columns-only form under 'ignore', reports it before the INSERT is
+        re-submitted. An INSERT naming only the yml columns would fill tag with NULL."""
         yml_path = (project.project_root, "models", "models.yml")
         self._delete_inserts(project)
         write_file(BY_NAME_MODELS_YML_TAG_DROPPED, *yml_path)
@@ -726,7 +725,8 @@ class TestInsertWritesByName:
             result = get_result_by_name(results, "by_name_table_ignore")
             assert result is not None, "by_name_table_ignore not found in results"
             assert result.status.name == "Error", result.message
-            assert "enforced contract that failed" in result.message, result.message
+            assert "schema drift detected" in result.message.lower(), result.message
+            assert "column removed: 'tag'" in result.message, result.message
         finally:
             write_file(BY_NAME_MODELS_YML, *yml_path)
 
