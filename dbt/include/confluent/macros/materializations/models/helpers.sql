@@ -316,6 +316,16 @@ WITH (
   {% set drift_metadata = adapter.partition_drift_metadata(
     load_result('get_drift_metadata').table
   ) %}
+  {# A streaming_table, or a table with an enforced contract, is built from the yml columns, so it
+     stores their types rather than the SELECT's (see fitted_type). #}
+  {% set built_from_yml = config.get('materialized') == 'streaming_table'
+                          or config.get('contract').enforced %}
+  {# The SQL that stands for the table's columns in the dry-run. A table built from yml columns is
+     exactly the yml's columns, with the yml's types, whatever the SELECT returns, so it's the yml
+     as `SELECT CAST(NULL AS <data_type>) AS <name>, ...`. Whether the SELECT fits the yml is dbt's
+     contract check's concern. Any other model is its own SELECT. #}
+  {% set columns_sql = get_empty_schema_sql(model['columns'])
+                       if built_from_yml and model['columns'] else sql %}
   {% if has_select_query %}
     {# Dry-run in the mode that evaluates the SELECT when the model is
        built: `table` creates its CTAS in snapshot_ddl (table.sql), so its
@@ -333,7 +343,7 @@ WITH (
     {% set dry_run_columns = adapter.get_columns_from_dry_run(
       existing_relation,
       drift_metadata,
-      sql,
+      columns_sql,
       execution_mode=dry_run_mode,
       compute_pool_id=config.get('compute_pool_id', none)
     ) %}
@@ -361,11 +371,6 @@ WITH (
       {% do adapter.defer_drop(leaked_temp_relation) %}
     {% endif %}
   {% endif %}
-
-  {# A streaming_table, or a table with an enforced contract, is built from the yml columns, so it
-     stores their types rather than the SELECT's (see fitted_type). #}
-  {% set built_from_yml = config.get('materialized') == 'streaming_table'
-                          or config.get('contract').enforced %}
 
   {# `connector` (streaming_source) is rendered into the DDL's WITH clause
      but configured outside `with` — pass it along so a connector change is
