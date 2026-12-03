@@ -190,10 +190,14 @@ wheels = [
 
 [[package]]
 name = "confluent-sql"
-version = "0.10.0rc0"
-source = { git = "https://github.com/confluentinc/confluent-sql.git?rev=a9c9ea0821a30801e6a2554a76787d53e3abe04b#a9c9ea0821a30801e6a2554a76787d53e3abe04b" }
+version = "0.10.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b1/41/6d9f5551cb952120573c872ebaab9cf8fd1b187e898a895f058557bb8fa1/confluent_sql-0.10.0.tar.gz", hash = "sha256:98b1e19d2c4bc11ae0a2faec111d380cdb07c00789014679ea19ef292e0199ea", size = 547787, upload-time = "2026-12-03T15:36:38.281Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0e/51/d7b948100c0f1cc5ec9d627f1bdac7b8fee78db6d74bc049ab2c29b512b1/confluent_sql-0.10.0-py3-none-any.whl", hash = "sha256:1afc42bbc4a86ecea41418283090fe8334a216fc326d01c1dfc3c4c702cb3027", size = 213975, upload-time = "2026-12-03T15:36:37.043Z" },
 ]
 
 [[package]]
@@ -409,7 +413,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "agate", specifier = ">=1.7.0,<1.10" },
-    { name = "confluent-sql", git = "https://github.com/confluentinc/confluent-sql.git?rev=a9c9ea0821a30801e6a2554a76787d53e3abe04b" },
+    { name = "confluent-sql", specifier = "~=0.10.0" },
     { name = "dbt-adapters", specifier = "~=1.24.5" },
     { name = "dbt-common", specifier = ">=1.37.5,<1.40" },
     { name = "dbt-core", specifier = "~=1.12.0" },
