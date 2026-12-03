@@ -113,8 +113,8 @@ class YmlDeclaredTypeDrift(ConfluentFixtures):
     def setup(self, project):
         run_dbt(["run", "--full-refresh"])
 
-    # DBT-43 requirement: For a yml-built table, an unchanged model re-runs clean even when the SELECT's
-    # length, precision or nested nullability differs from the yml's.
+    # DBT-43 requirement: For a yml-built table, an unchanged model re-runs clean even when the
+    # SELECT's length, precision or nested nullability differs from the yml's.
     def test_unchanged_rerun_does_not_drift(self, project):
         """The SELECT's lengths, precisions and nested nullability differ from the yml's, but
         the model hasn't changed, so the re-run must not report drift."""
@@ -139,8 +139,8 @@ class YmlDeclaredTypeDrift(ConfluentFixtures):
         assert_drift_error(results, self.model_name)
         return get_result_by_name(results, self.model_name).message
 
-    # DBT-43 requirement: A yml-only data_type change is reported as drift, naming the new yml type as
-    # expected.
+    # DBT-43 requirement: A yml-only data_type change is reported as drift, naming the new yml type
+    # as expected.
     def test_yml_only_type_change_drifts(self, project):
         """Only the yml `amount` type changes; the SELECT is untouched. The table still has the
         old type, so that is drift, and the new yml type is the expected one."""
