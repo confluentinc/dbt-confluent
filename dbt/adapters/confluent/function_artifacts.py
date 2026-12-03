@@ -24,7 +24,7 @@ import re
 import shlex
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import NamedTuple, NewType
+from typing import NamedTuple, NewType, cast
 
 from confluent_sql import ArtifactContentFormat, ArtifactRuntimeLanguage, Connection, FlinkArtifact
 from dbt_common.exceptions import CompilationError
@@ -534,7 +534,11 @@ class ArtifactSweeper:
                 f"FROM `{self._database}`.`INFORMATION_SCHEMA`.`ROUTINES` "
                 "WHERE EXTERNAL_ARTIFACTS IS NOT NULL"
             )
-            rows = cursor.fetchall()
+            # confluent-sql-0.11-typing: revisit this cast once confluent-sql 0.11.x makes
+            # `Cursor` generic over its row type (see DRIVER_TYPING_ISSUES.md, issue 1). A
+            # default (non-dict, snapshot) cursor yields plain tuples of the three selected
+            # columns; the driver's `ResultRow` union is wider than what this query can return.
+            rows = cast("list[tuple[str, str, str]]", cursor.fetchall())
         finally:
             cursor.close()
         users: dict[str, list[str]] = {}
