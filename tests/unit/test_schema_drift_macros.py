@@ -22,7 +22,8 @@ MACRO_FILE = (
 MODEL_SQL = "select id from src"
 # Opaque stand-ins: the macro hands the resolver's result on as is.
 DRY_RUN = DryRunColumns(existing={"id": "existing type"}, expected={"id": "expected type"})
-# The model's yml columns; the stand-in for dbt's get_empty_schema_sql renders them as DECLARED_SQL.
+# The model's yml columns; the stand-in for dbt's get_empty_schema_sql renders them as
+# DECLARED_SQL.
 YML_COLUMNS = {"id": {"name": "id", "data_type": "bigint"}}
 DECLARED_SQL = "select cast(null as bigint) as id"
 TEMP_NAME = "__dbt_tmp_schema_check_my_model"

@@ -225,8 +225,6 @@ def test_decide_action_wiring(kwargs, expected_action, looked_up, logic_checked)
 
 FAIL = "fail"
 IGNORE = "ignore"
-# Not asserted: on a restart the contract check runs in streaming_table.sql, not in decide_action.
-NOT_COVERED = None
 
 
 @dataclass(frozen=True)
@@ -239,7 +237,7 @@ class CheckCase:
     # What inspect_statement finds; None for a materialization with no statement to inspect.
     inspected: StatementInspection | None
     expect_drift_check: bool
-    expect_contract_check: bool | None
+    expect_contract_check: bool
 
 
 CHECK_CASES = {
@@ -286,14 +284,17 @@ CHECK_CASES = {
         expect_drift_check=False,
         expect_contract_check=False,
     ),
-    # A restart runs the drift check under both settings.
+    # A restart runs the drift check under both settings. It doesn't run the contract check here:
+    # streaming_table.sql runs it on every action, restart included, so a restart is still checked.
+    # If this starts failing, a contract check was added to decide_action's restart path. Confirm
+    # it isn't a duplicate of the one in streaming_table.sql before updating the expectation.
     "st-restart-fail": CheckCase(
         materialized="streaming_table",
         on_schema_drift=FAIL,
         contract_enforced=False,
         inspected=TERMINAL,
         expect_drift_check=True,
-        expect_contract_check=NOT_COVERED,
+        expect_contract_check=False,
     ),
     "st-restart-ignore": CheckCase(
         materialized="streaming_table",
@@ -301,7 +302,7 @@ CHECK_CASES = {
         contract_enforced=False,
         inspected=TERMINAL,
         expect_drift_check=True,
-        expect_contract_check=NOT_COVERED,
+        expect_contract_check=False,
     ),
 }
 
@@ -326,5 +327,4 @@ def test_contract_check_accompanies_drift_check(case: CheckCase):
 
     calls = [name for name, _, _ in adapter.method_calls]
     assert ("check_schema_drift" in calls) is case.expect_drift_check
-    if case.expect_contract_check is not NOT_COVERED:
-        assert bool(checks) is case.expect_contract_check
+    assert bool(checks) is case.expect_contract_check

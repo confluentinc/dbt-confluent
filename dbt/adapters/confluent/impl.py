@@ -1481,9 +1481,10 @@ class ConfluentAdapter(SQLAdapter):
         Dry-runs `sql`, then `SELECT * FROM <relation>`, in the same mode and on the same compute
         pool, and returns both result schemas' column types, keyed by name in query order. `sql`
         is the SQL that stands for the table's columns: the model's SELECT, or, for a table built
-        from yml columns, the yml's columns as `SELECT CAST(NULL AS <data_type>) AS <name>, ...`. `check_for_schema_drift` hands the result to `check_schema_drift`, as
-        `dry_run_columns`, in place of creating and introspecting a temp table. Both sides are
-        Flink's own types, so nothing has to be rendered to INFORMATION_SCHEMA spelling.
+        from yml columns, the yml's columns as `SELECT CAST(NULL AS <data_type>) AS <name>, ...`.
+        `check_for_schema_drift` hands the result to `check_schema_drift`, as `dry_run_columns`,
+        in place of creating and introspecting a temp table. Both sides are Flink's own types, so
+        nothing has to be rendered to INFORMATION_SCHEMA spelling.
 
         drift_metadata is the existing relation's DriftMetadata (see `check_schema_drift`). Before
         any dry-run, it's checked the way `check_schema_drift` checks it, so a materialized table,
@@ -1516,7 +1517,7 @@ class ConfluentAdapter(SQLAdapter):
         expected = self._dry_run_columns(
             relation,
             sql,
-            "the model's SELECT",
+            "the model's columns",
             execution_mode=execution_mode,
             compute_pool_id=compute_pool_id,
         )

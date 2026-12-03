@@ -3,9 +3,10 @@
 The schema drift check dry-runs both the SQL that stands for the table's columns and
 `SELECT * FROM` the existing table, and compares the two result schemas as confluent-sql
 `ColumnTypeDefinition`s. For a table built from yml columns (a `streaming_table`, or a `table` with
-an enforced contract) that SQL is the yml's columns, as `SELECT CAST(NULL AS <data_type>) AS <name>,
-...`; for any other table it's the model's SELECT. A stored table's dry-run schema matches the SQL
-it was created from, except for two differences, plus a third for a table built from yml columns:
+an enforced contract) that SQL is the yml's columns, as
+`SELECT CAST(NULL AS <data_type>) AS <name>, ...`; for any other table it's the model's SELECT.
+A stored table's dry-run schema matches the SQL it was created from, except for two differences,
+plus a third for a table built from yml columns:
 
 - Top-level nullability, which `fitted_type` takes from the table; its docstring says why.
   Nullability inside an ARRAY, MULTISET, MAP or ROW is kept.
@@ -55,12 +56,12 @@ def fitted_type(
     expected_type: ColumnTypeDefinition,
     built_from_yml: bool = False,
 ) -> ColumnTypeDefinition:
-    """Return expected_type, the column type from the dry-run of the SQL that stands for the table's
-    columns (the model's SELECT, or the yml's columns for a table built from yml), with the parts
-    the drift check lets differ taken from existing_type, the existing table's type for the same
-    column. The column has drifted if the result isn't equal to existing_type, and the drift
-    message shows the result as the expected type, so it only shows differences that count. The
-    inputs aren't modified.
+    """Return expected_type, the column type from the dry-run of the SQL that stands for the
+    table's columns (the model's SELECT, or the yml's columns for a table built from yml), with
+    the parts the drift check lets differ taken from existing_type, the existing table's type for
+    the same column. The column has drifted if the result isn't equal to existing_type, and the
+    drift message shows the result as the expected type, so it only shows differences that count.
+    The inputs aren't modified.
 
     Top-level nullability is taken from the table. It can differ without the model changing, and
     the temp-table check never compared it (FULL_DATA_TYPE leaves it out). A table built from yml
