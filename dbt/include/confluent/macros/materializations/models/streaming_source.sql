@@ -33,7 +33,7 @@
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
   -- Every phase runs on the skip path too, so hooks fire whether or not the
-  -- model was rebuilt. Both pre phases come before decide_action, which drops
+  -- model was rebuilt. Both pre phases come before prepare_action, which drops
   -- the existing relation on --full-refresh, so a pre-hook can still see what
   -- is about to be replaced.
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
@@ -42,9 +42,12 @@
   {# Recovery is not safe for streaming_source: the CREATE statement also
      attaches the connector, and Flink doesn't support re-attaching to an
      existing table. Pass recoverable=false so a dead connector statement
-     surfaces as a SKIP (with a log line from decide_action) — user must
+     surfaces as a SKIP (with a log line from prepare_action) — user must
      run --full-refresh. Tracked as a follow-up to #32/#33. #}
-  {% set action = decide_action(existing_relation, has_select_query=false, recoverable=false) %}
+  {% set plan = plan_action(existing_relation, recoverable=false) %}
+  {{ enforce_checks(plan, existing_relation, has_select_query=false) }}
+  {{ prepare_action(plan.action, existing_relation) }}
+  {% set action = plan.action %}
 
   {% if action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
