@@ -42,7 +42,7 @@ Supported dependency versions (CI runs the unit tests against both the lowest an
 | `dbt-common` | `>=1.37.5, <1.40` |
 | `dbt-adapters` | `>=1.24.5, <1.25` |
 | `agate` | `>=1.7.0, <1.10` |
-| `confluent-sql` | `>=0.9.0, <0.10` |
+| `confluent-sql` | `>=0.10.0, <0.11` |
 
 ## Configuration
 
