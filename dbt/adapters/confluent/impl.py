@@ -544,14 +544,14 @@ class ConfluentAdapter(SQLAdapter):
     def statement_needs_restart(self, statement_name: str) -> bool:
         """Return True if the long-running statement should be re-submitted.
 
-        Kept for macros that call it; `decide_action` uses inspect_statement, which returns the
+        Kept for macros that call it; `plan_action` uses inspect_statement, which returns the
         same answer and the statement's SQL from one lookup.
         """
         return self.inspect_statement(statement_name).needs_restart
 
     @available
     def inspect_statement(self, statement_name: str) -> StatementInspection:
-        """Look up the long-running statement once, for `decide_action` (Jinja).
+        """Look up the long-running statement once, for `plan_action` (Jinja).
 
         Returns `needs_restart`: True when the statement is missing (404, or 403 under
         pool-scoped roles — see _handle_pool_scoped_403) or in a terminal phase (COMPLETED,
@@ -560,7 +560,7 @@ class ConfluentAdapter(SQLAdapter):
         the SQL Confluent stores for the statement, exactly as submitted, or None when there's no
         statement to read. No side effects.
 
-        `decide_action` uses `needs_restart` to recover a streaming_table whose INSERT died
+        `plan_action` uses `needs_restart` to recover a streaming_table whose INSERT died
         without the table being dropped, and `sql` for the SQL logic check.
         """
         handle = self.connections.get_thread_handle()
