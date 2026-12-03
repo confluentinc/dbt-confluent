@@ -22,6 +22,9 @@ MACRO_FILE = (
 MODEL_SQL = "select id from src"
 # Opaque stand-ins: the macro hands the resolver's result on as is.
 DRY_RUN = DryRunColumns(existing={"id": "existing type"}, expected={"id": "expected type"})
+# The model's yml columns; the stand-in for dbt's get_empty_schema_sql renders them as DECLARED_SQL.
+YML_COLUMNS = {"id": {"name": "id", "data_type": "bigint"}}
+DECLARED_SQL = "select cast(null as bigint) as id"
 TEMP_NAME = "__dbt_tmp_schema_check_my_model"
 COLUMNS_FROM = "FROM INFORMATION_SCHEMA.`COLUMNS`"
 DISTRIBUTION_FILTER = "DISTRIBUTION_ORDINAL_POSITION IS NOT NULL"
@@ -61,6 +64,8 @@ class _Harness:
             config=_Config({"contract": {"enforced": False}, **config}),
             this=self.existing,
             sql=MODEL_SQL,
+            model={"columns": YML_COLUMNS},
+            get_empty_schema_sql=lambda columns: DECLARED_SQL if columns else "",
             statement=self._statement,
             load_result=self._load_result,
         )
@@ -127,7 +132,11 @@ def test_dry_run_path_creates_nothing(materialized, mode):
     )
     partitioned = harness.adapter.partition_drift_metadata.return_value
     harness.adapter.get_columns_from_dry_run.assert_called_once_with(
-        harness.existing, partitioned, MODEL_SQL, execution_mode=mode, compute_pool_id=None
+        harness.existing,
+        partitioned,
+        DECLARED_SQL if materialized == "streaming_table" else MODEL_SQL,
+        execution_mode=mode,
+        compute_pool_id=None,
     )
     args, kwargs = harness.drift_call
     assert args[0] == harness.existing
@@ -352,3 +361,26 @@ def test_built_from_yml_passed_to_check_schema_drift(
 
     args, kwargs = harness.drift_call
     assert kwargs["built_from_yml"] == expected_built_from_yml
+
+
+@pytest.mark.parametrize(
+    ("materialized", "contract", "expected_sql"),
+    [
+        ("streaming_table", None, DECLARED_SQL),
+        ("table", {"enforced": True}, DECLARED_SQL),
+        ("table", {"enforced": False}, MODEL_SQL),
+    ],
+    ids=["streaming_table", "table-enforced-contract", "table-unenforced-contract"],
+)
+def test_dry_run_columns_sql_is_the_yml_when_built_from_yml(materialized, contract, expected_sql):
+    """A table built from yml columns is the yml's columns, so the dry-run is of the yml's
+    cast-null SELECT, not the model's. Any other table dry-runs its own SELECT."""
+    config = {"materialized": materialized}
+    if contract is not None:
+        config["contract"] = contract
+    harness = _Harness(config, dry_run_result=DRY_RUN)
+
+    harness.run()
+
+    args, _ = harness.adapter.get_columns_from_dry_run.call_args
+    assert args[2] == expected_sql
