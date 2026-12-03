@@ -314,8 +314,13 @@ class ConfluentAdapter(SQLAdapter):
         dbt-adapters reads cursor.description, which carries no lengths. The contract check needs a
         yml column's length to tell STRING or BYTES from a shorter VARCHAR or VARBINARY
         (`fit_contract_columns`), and the statement's result schema has it.
+
+        The schema comes from a `sql.dry-run`, not a real query: Flink plans the statement and
+        reports its result schema without starting it, which takes a fraction of the time a
+        submitted statement takes to reach RUNNING, and leaves no statement behind.
         """
-        _, cursor = self.connections.add_select_query(sql)
+        schema = self.connections.dry_run_schema(sql)
+        columns = schema.columns if schema is not None else []
         return [
             cast(
                 ConfluentColumn,
@@ -326,7 +331,7 @@ class ConfluentAdapter(SQLAdapter):
                     char_size=column.type.length,
                 ),
             )
-            for column in cursor.statement.schema.columns
+            for column in columns
         ]
 
     @available
@@ -1328,7 +1333,8 @@ class ConfluentAdapter(SQLAdapter):
 
         The columns come from exactly one of:
             dry_run_columns  — from `get_columns_from_dry_run` (SELECT models): the model's SELECT
-                               (expected) and the existing table (existing), each dry-run. Its
+                               (expected; the yml's columns, for a table built from yml) and the
+                               existing table (existing), each dry-run. Its
                                expected map must be non-empty. They're compared as Flink types,
                                with the model's fitted to the table's by `fitted_type` (the table's
                                top-level nullability, and its string MAP keys and MULTISET elements
@@ -1359,8 +1365,9 @@ class ConfluentAdapter(SQLAdapter):
         other option. None for materializations without a connector.
 
         `built_from_yml` says the table was built from yml columns (a `streaming_table`, or a
-        `table` with an enforced contract). On the dry-run path, `fitted_type` then lets a
-        CHAR(n) or BINARY(n) column match the table's STRING or BYTES.
+        `table` with an enforced contract), so the table is compared with the yml, not the SELECT.
+        On the dry-run path, `fitted_type` then lets a CHAR(n) or BINARY(n) column match the
+        table's STRING or BYTES.
         """
         assert existing_relation.identifier is not None
         if (temp_relation is None) == (dry_run_columns is None):
@@ -1469,13 +1476,15 @@ class ConfluentAdapter(SQLAdapter):
         execution_mode: str | None = None,
         compute_pool_id: str | None = None,
     ) -> DryRunColumns | None:
-        """Resolve the model's and the existing table's columns with two dry-runs.
+        """Resolve the expected and the existing table's columns with two dry-runs.
 
-        Dry-runs the model's SELECT, then `SELECT * FROM <relation>`, in the same mode and on
-        the same compute pool, and returns both result schemas' column types, keyed by name in
-        query order. `check_for_schema_drift` hands the result to `check_schema_drift`, as
-        `dry_run_columns`, in place of creating and introspecting a temp table. Both sides are
-        Flink's own types, so nothing has to be rendered to INFORMATION_SCHEMA spelling.
+        Dry-runs `sql`, then `SELECT * FROM <relation>`, in the same mode and on the same compute
+        pool, and returns both result schemas' column types, keyed by name in query order. `sql`
+        is the SQL that stands for the table's columns: the model's SELECT, or, for a table built
+        from yml columns, the yml's columns as `SELECT CAST(NULL AS <data_type>) AS <name>, ...`.
+        `check_for_schema_drift` hands the result to `check_schema_drift`, as `dry_run_columns`,
+        in place of creating and introspecting a temp table. Both sides are Flink's own types, so
+        nothing has to be rendered to INFORMATION_SCHEMA spelling.
 
         drift_metadata is the existing relation's DriftMetadata (see `check_schema_drift`). Before
         any dry-run, it's checked the way `check_schema_drift` checks it, so a materialized table,
@@ -1508,7 +1517,7 @@ class ConfluentAdapter(SQLAdapter):
         expected = self._dry_run_columns(
             relation,
             sql,
-            "the model's SELECT",
+            "the model's columns",
             execution_mode=execution_mode,
             compute_pool_id=compute_pool_id,
         )
