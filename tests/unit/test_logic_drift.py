@@ -6,6 +6,7 @@ the macros touch (as test_schema_drift_macros.py does), then check which adapter
 export the underscore macros.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -124,8 +125,12 @@ def _render_decide_action(
     full_refresh=False,
     empty=False,
     invocation_args=None,
+    contract_checks=None,
 ):
-    """Render helpers.sql and run decide_action. Returns (action, adapter mock)."""
+    """Render helpers.sql and run decide_action. Returns (action, adapter mock).
+
+    contract_checks, if given, collects a call per run of dbt's contract check.
+    """
     adapter = MagicMock()
     adapter.Relation = ConfluentRelation
     adapter.inspect_statement.return_value = inspected
@@ -147,6 +152,12 @@ def _render_decide_action(
         flags=SimpleNamespace(EMPTY=empty),
         invocation_args_dict=invocation_args or {},
         execute=True,
+        # The yml-built path's drift check dry-runs the yml's columns.
+        model={"columns": {}},
+        get_empty_schema_sql=lambda columns: "select cast(null as bigint) as id",
+        get_assert_columns_equivalent=lambda sql: (
+            (contract_checks.append(sql) if contract_checks is not None else None) or ""
+        ),
     )
     env.globals["return"] = _raise_return
     # Macros from other files that the _prepare_create path calls.
@@ -210,3 +221,110 @@ def test_decide_action_wiring(kwargs, expected_action, looked_up, logic_checked)
     else:
         adapter.check_logic_drift.assert_not_called()
     assert "statement_needs_restart" not in calls
+
+
+FAIL = "fail"
+IGNORE = "ignore"
+# Not asserted: on a restart the contract check runs in streaming_table.sql, not in decide_action.
+NOT_COVERED = None
+
+
+@dataclass(frozen=True)
+class CheckCase:
+    """A model's setup, and which checks `decide_action` should run for it."""
+
+    materialized: str
+    on_schema_drift: str
+    contract_enforced: bool
+    # What inspect_statement finds; None for a materialization with no statement to inspect.
+    inspected: StatementInspection | None
+    expect_drift_check: bool
+    expect_contract_check: bool | None
+
+
+CHECK_CASES = {
+    # Skip under 'fail': both checks run, for a model built from yml columns.
+    "st-skip-fail": CheckCase(
+        materialized="streaming_table",
+        on_schema_drift=FAIL,
+        contract_enforced=False,
+        inspected=HEALTHY,
+        expect_drift_check=True,
+        expect_contract_check=True,
+    ),
+    "table-skip-fail": CheckCase(
+        materialized="table",
+        on_schema_drift=FAIL,
+        contract_enforced=True,
+        inspected=None,
+        expect_drift_check=True,
+        expect_contract_check=True,
+    ),
+    # A table without a contract has none to check.
+    "table-no-contract": CheckCase(
+        materialized="table",
+        on_schema_drift=FAIL,
+        contract_enforced=False,
+        inspected=None,
+        expect_drift_check=True,
+        expect_contract_check=False,
+    ),
+    # The one intentional gap: a skip under 'ignore' enforces nothing.
+    "st-skip-ignore": CheckCase(
+        materialized="streaming_table",
+        on_schema_drift=IGNORE,
+        contract_enforced=False,
+        inspected=HEALTHY,
+        expect_drift_check=False,
+        expect_contract_check=False,
+    ),
+    "table-skip-ignore": CheckCase(
+        materialized="table",
+        on_schema_drift=IGNORE,
+        contract_enforced=True,
+        inspected=None,
+        expect_drift_check=False,
+        expect_contract_check=False,
+    ),
+    # A restart runs the drift check under both settings.
+    "st-restart-fail": CheckCase(
+        materialized="streaming_table",
+        on_schema_drift=FAIL,
+        contract_enforced=False,
+        inspected=TERMINAL,
+        expect_drift_check=True,
+        expect_contract_check=NOT_COVERED,
+    ),
+    "st-restart-ignore": CheckCase(
+        materialized="streaming_table",
+        on_schema_drift=IGNORE,
+        contract_enforced=False,
+        inspected=TERMINAL,
+        expect_drift_check=True,
+        expect_contract_check=NOT_COVERED,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", CHECK_CASES.values(), ids=CHECK_CASES.keys())
+def test_contract_check_accompanies_drift_check(case: CheckCase):
+    # A model built from yml columns is checked against its contract whenever it is checked for
+    # drift. The exception is a skip under 'ignore', which enforces nothing.
+    checks = []
+
+    _, adapter = _render_decide_action(
+        config={
+            "materialized": case.materialized,
+            "on_schema_drift": case.on_schema_drift,
+            "contract": SimpleNamespace(enforced=case.contract_enforced),
+        },
+        existing=relation("my_model"),
+        inspected=case.inspected,
+        recoverable=case.materialized == "streaming_table",
+        contract_checks=checks,
+    )
+
+    calls = [name for name, _, _ in adapter.method_calls]
+    assert ("check_schema_drift" in calls) is case.expect_drift_check
+    if case.expect_contract_check is not NOT_COVERED:
+        assert bool(checks) is case.expect_contract_check

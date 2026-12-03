@@ -253,8 +253,9 @@ WITH (
        'ignore' — no check, except the restart path still needs a columns-only check (benign
                   options/distribution drift is fine, but a column mismatch would make the
                   re-submitted INSERT fail at Flink, or write NULL into a table column the model
-                  no longer selects). No logic check. A skipped model still gets the contract
-                  check.
+                  no longer selects). No logic check, and no contract check on a skipped
+                  model: a healthy skip enforces nothing under 'ignore', so a SELECT that has
+                  diverged from the yml is tolerated.
      Validated here, the single place on_schema_drift is consumed. #}
   {% set on_schema_drift = config.get('on_schema_drift', 'fail') %}
   {% if on_schema_drift == 'fail' %}
@@ -268,8 +269,6 @@ WITH (
   {% elif on_schema_drift == 'ignore' %}
     {% if restart %}
       {{ check_for_schema_drift(existing_relation, has_select_query, enforce='columns') }}
-    {% else %}
-      {{ _assert_select_matches_contract(has_select_query) }}
     {% endif %}
   {% else %}
     {% set msg = "Invalid value for on_schema_drift ('%s'). Expected 'ignore' or 'fail'." % on_schema_drift %}
@@ -284,8 +283,8 @@ WITH (
      runs it on 'restart'). A skipped one builds nothing, and the drift check compares the table
      with the yml, not the SELECT, so without this a SELECT that no longer returns the yml's
      columns would pass unnoticed. Only a model built from yml columns has a contract to check;
-     any other model's SELECT is what the drift check compares. Runs whatever on_schema_drift is,
-     as the contract is always enforced when a model is built. #}
+     any other model's SELECT is what the drift check compares. Not run under
+     on_schema_drift='ignore', which enforces nothing on a healthy skip. #}
   {% if has_select_query
         and (config.get('materialized') == 'streaming_table' or config.get('contract').enforced) %}
     {% do get_assert_columns_equivalent(sql) %}
