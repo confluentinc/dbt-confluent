@@ -224,10 +224,18 @@ TABLE_MODEL_EXTRA_COLUMN = """
 select order_id, price, order_time, order_id as duplicate_col from {{ ref('source_for_drift') }}
 """
 
-TABLE_MODEL_COLUMN_REMOVED = """
-{{ config(materialized='table') }}
-select order_id, price from {{ ref('source_for_drift') }}
-"""
+# The column the *_REMOVED / *_DROPPED fixtures below leave out, and that the drift error names.
+DROPPED_COLUMN = "order_time"
+COLUMN_REMOVED_MESSAGE = f"column removed: '{DROPPED_COLUMN}'"
+
+
+def without(text: str, fragment: str) -> str:
+    """text with fragment removed, which must be there."""
+    assert fragment in text, f"{fragment!r} not found"
+    return text.replace(fragment, "")
+
+
+TABLE_MODEL_COLUMN_REMOVED = without(TABLE_MODEL, f", {DROPPED_COLUMN}")
 
 # -- Streaming table models --
 
@@ -255,20 +263,12 @@ models:
         data_type: timestamp(3)
 """
 
-# The yml no longer declares order_time, though the SELECT still returns it and the table has it.
-STREAMING_TABLE_MODELS_YML_COLUMN_DROPPED = """
-models:
-  - name: my_streaming_table
-    columns:
-      - name: order_id
-        data_type: bigint
-        constraints:
-          - type: not_null
-          - type: primary_key
-            expression: "not enforced"
-      - name: price
-        data_type: decimal(10,2)
-"""
+# The yml no longer declares the dropped column, though the SELECT still returns it and the table
+# has it.
+STREAMING_TABLE_MODELS_YML_COLUMN_DROPPED = without(
+    STREAMING_TABLE_MODELS_YML,
+    f"      - name: {DROPPED_COLUMN}\n        data_type: timestamp(3)\n",
+)
 
 # -- Streaming source models --
 
@@ -440,12 +440,12 @@ class TestSchemaDriftDetection(ConfluentFixtures):
 
     # DBT-43 requirement: Added and removed SELECT columns are still reported as drift.
     def test_removed_select_column_drift_detected(self, project):
-        """my_table's SELECT drops order_time, which the table still has."""
+        """my_table's SELECT drops DROPPED_COLUMN, which the table still has."""
         set_model_file(project, relation(project, "my_table"), TABLE_MODEL_COLUMN_REMOVED)
         try:
             result = run_dbt(["run"], expect_pass=False)
             assert_drift_error(result, "my_table")
-            assert "column removed: 'order_time'" in get_result_by_name(result, "my_table").message
+            assert COLUMN_REMOVED_MESSAGE in get_result_by_name(result, "my_table").message
         finally:
             set_model_file(project, relation(project, "my_table"), TABLE_MODEL)
 
@@ -610,7 +610,7 @@ class TestStreamingRestartUnderIgnore(ConfluentFixtures):
             result = run_dbt(["run"], expect_pass=False)
             assert_drift_error(result, "my_streaming_table")
             message = get_result_by_name(result, "my_streaming_table").message
-            assert "column removed: 'order_time'" in message
+            assert COLUMN_REMOVED_MESSAGE in message
         finally:
             write_file(STREAMING_TABLE_MODELS_YML, project.project_root, "models", "models.yml")
 
@@ -1040,8 +1040,8 @@ class TestYmlStreamingTableNullabilityAndTypes(ConfluentFixtures):
         assert dry_run_models(submitted) == {"yml_streaming_table"}
         assert not drift_temp_tables_created(submitted, project.adapter, "yml_streaming_table")
 
-    # DBT-43 requirement: For a yml-built table, an unchanged model re-runs clean even when the SELECT's
-    # length, precision or nested nullability differs from the yml's.
+    # DBT-43 requirement: For a yml-built table, an unchanged model re-runs clean even when the
+    # SELECT's length, precision or nested nullability differs from the yml's.
     # (The SELECT's type changes behind an unchanged yml type: not schema drift. The rest of
     # the requirement is in test_yml_declared_type_drift.py.)
     def test_select_type_change_is_not_schema_drift(self, project):
@@ -1125,8 +1125,8 @@ class TestProtobufMapKey(ConfluentFixtures):
         message = get_result_by_name(results, "protobuf_map_key").message
         assert message == "SKIP", f"protobuf_map_key was not skipped (message: {message})"
 
-    # DBT-43 requirement: A yml-only data_type change is reported as drift, naming the new yml type as
-    # expected.
+    # DBT-43 requirement: A yml-only data_type change is reported as drift, naming the new yml type
+    # as expected.
     def test_longer_key_drifts(self, project):
         """Only the yml's key type changes, since the table stores the yml's types, not the
         SELECT's."""
