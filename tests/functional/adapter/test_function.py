@@ -20,7 +20,6 @@ from pathlib import Path
 import pytest
 
 from dbt.adapters.confluent import functions
-from dbt.adapters.confluent.connections import ConfluentConnectionManager
 from dbt.adapters.confluent.function_artifacts import artifact_project
 from dbt.tests.util import run_dbt, run_dbt_and_capture, write_file
 from tests.functional.adapter._helpers import (
@@ -87,20 +86,6 @@ def detected_state(monkeypatch):
 
     monkeypatch.setattr(functions, "plan_function_change", recording)
     return results
-
-
-@pytest.fixture
-def submitted_sql(monkeypatch):
-    """The SQL of every statement submitted to Flink during the test, in order."""
-    submitted: list[str] = []
-    real = ConfluentConnectionManager.add_query
-
-    def recording(self, sql, *args, **kwargs):
-        submitted.append(sql)
-        return real(self, sql, *args, **kwargs)
-
-    monkeypatch.setattr(ConfluentConnectionManager, "add_query", recording)
-    return submitted
 
 
 def our_artifacts(project) -> list:
@@ -419,6 +404,17 @@ class TestFunctionRunsHooks(FunctionFixtures):
             return matches[0]
 
         assert position(self.PRE_MARKER) < position("CREATE FUNCTION") < position(self.POST_MARKER)
+
+    def test_hooks_run_when_function_is_unchanged(self, project, submitted_sql):
+        """Builds on the test above: its function is live, so this build submits nothing, and
+        the hooks still run, around that."""
+        run_dbt(["build"])
+
+        def count(fragment: str) -> int:
+            return sum(fragment.lower() in sql.lower() for sql in submitted_sql)
+
+        assert count("CREATE FUNCTION") == 0
+        assert count(self.PRE_MARKER) == count(self.POST_MARKER) == 1
 
 
 @requires_global_key
