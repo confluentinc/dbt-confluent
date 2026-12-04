@@ -751,21 +751,18 @@ class TestMaterializedTableSwitchGuard(_MTFixtures):
 
 
 class TestMaterializedTableReverseSwitch(_MTFixtures):
-    """A model that already exists as a materialized table cannot be adopted
-    by the drop-and-recreate materializations: a plain run as `table` must
-    fail with a dedicated error (an MT reports TABLE_TYPE='BASE TABLE', so
-    without the IS_MATERIALIZED check the drift check would pass and the run
-    would silently skip, leaving Flink maintaining the old defining query).
+    """A model that already exists as a materialized table isn't replaced by a `table` model on a
+    plain run: table.sql looks up the existing relation's kind (IS_MATERIALIZED, since an MT
+    reports TABLE_TYPE='BASE TABLE') and, for an MT, fails with a dedicated error before any
+    statement delete or drop. This is an explicit check in table.sql, no longer the drift check.
 
-    --full-refresh drops the MT via drop_relation's IS_MATERIALIZED pre-check
-    (a plain DROP TABLE would be silently accepted but phantom-drop the MT,
-    blocking the recreate) and then recreates it as a regular table. This
-    used to be platform-blocked: dropping a relation didn't delete its Schema
-    Registry subjects, and the `table` snapshot CTAS registers a keyless
-    schema while the MT registered a keyed one, so the lingering
-    '<name>-value' subject was incompatible with the recreate. Confluent has
-    since fixed the underlying subject cleanup on drop (confirmed 2026-09-30),
-    so the recreate now succeeds outright."""
+    --full-refresh drops the MT via drop_materialized_table (a plain DROP TABLE would be silently
+    accepted but phantom-drop the MT, blocking the recreate) and then rebuilds it as a regular
+    table. This used to be platform-blocked: dropping a relation didn't delete its Schema Registry
+    subjects, and the `table` snapshot CTAS registers a keyless schema while the MT registered a
+    keyed one, so the lingering '<name>-value' subject was incompatible with the recreate.
+    Confluent has since fixed the underlying subject cleanup on drop (confirmed 2026-09-30), so the
+    recreate now succeeds outright."""
 
     NAME = "matrevswitch"
     SRC = "src_revswitch"
@@ -801,7 +798,7 @@ class TestMaterializedTableReverseSwitch(_MTFixtures):
         assert "materialized table" in r.message
         assert "--full-refresh" in r.message
 
-        # --full-refresh: the MT is dropped (via drop_relation's pre-check)
+        # --full-refresh: the MT is dropped (via drop_materialized_table)
         # and recreated as a regular table.
         results = run_dbt(["run", "--full-refresh", "-s", self.MT])
         assert all(r.status.name == "Success" for r in results)

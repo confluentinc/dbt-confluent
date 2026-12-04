@@ -4,8 +4,8 @@ Flink types a string literal like 'abc' as CHAR(3) and a binary literal like x'0
 Before the fix, dbt's contract check compared the literal's type name with the yml column's
 VARCHAR/VARBINARY and failed, requiring CAST(... AS STRING). After the fix, a CHAR(n)/BINARY(n)
 SELECT column is accepted for a yml STRING/BYTES (bare VARCHAR/VARBINARY) column, in both the
-contract check (every materialization that runs it) and the drift check (streaming_table; table
-with enforced contract).
+contract check (every materialization that runs it) and the drift check (streaming_table). A
+`table` has no drift check: it rebuilds on every run.
 """
 
 import pytest
@@ -85,7 +85,7 @@ models:
 class TestContractLiterals(ConfluentFixtures):
     """CHAR(n)/BINARY(n) literals pass the contract check and the drift check for STRING/BYTES
     columns. Run twice: the first run creates each model, and the second run re-runs them (the
-    streaming_table restarts its completed INSERT, the table skips, the materialized_table
+    streaming_table restarts its completed INSERT, the table rebuilds, the materialized_table
     re-asserts, and the view alters). Run 2 is a plain `dbt run`, so it takes the re-run paths.
     Both runs succeed."""
 
@@ -111,8 +111,8 @@ class TestContractLiterals(ConfluentFixtures):
         results, logs = run_dbt_and_capture(["run"])
         messages = {r.node.name: r.message for r in results}
         assert len(messages) == 4
-        # The table's drift check (dry-run path) found no drift.
-        assert messages["literal_table"] == "SKIP"
+        # The table rebuilds on every run, so its contract check passed again.
+        assert messages["literal_table"] == "Phase.COMPLETED"
         # The streaming_table's bounded INSERT has usually completed, so it restarts; if not, it
         # skips. Either way its drift check passed and it wasn't recreated.
         assert (
