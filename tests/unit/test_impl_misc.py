@@ -40,6 +40,21 @@ class TestConfluentRelation:
         )
         assert rel.make_confluent_fqn() == "`cluster-a`.`my_table`"
 
+    def test_render_limited_zero_has_no_subquery_alias(self):
+        """`--empty` limits refs to 0 rows; a trailing alias would clash with a user alias (#282)."""
+        rel = ConfluentRelation.create(
+            database="env-1", schema="cluster-a", identifier="my_table", type="table"
+        ).incorporate(limit=0)
+        assert rel.render_limited() == (
+            "(select * from `env-1`.`cluster-a`.`my_table` where false limit 0)"
+        )
+
+    def test_render_limited_n_has_no_subquery_alias(self):
+        rel = ConfluentRelation.create(
+            database="env-1", schema="cluster-a", identifier="my_table", type="table"
+        ).incorporate(limit=5)
+        assert "_dbt_limit_subq" not in rel.render_limited()
+
 
 # ---------------------------------------------------------------------------
 # ConfluentAdapter — class-level methods (no connection needed)
