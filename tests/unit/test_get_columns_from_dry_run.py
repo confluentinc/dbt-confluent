@@ -110,7 +110,7 @@ def test_model_without_schema_returns_none(adapter, debug_log, columns):
     adapter.connections.dry_run_schema.assert_called_once()
     (message,), _ = debug_log.call_args
     assert str(MODEL) in message
-    assert "the model's SELECT" in message
+    assert "the model's columns" in message
     assert "retry" not in message.lower()
 
 
