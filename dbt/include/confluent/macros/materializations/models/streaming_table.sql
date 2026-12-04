@@ -25,7 +25,7 @@
   -- any assumption from the framework
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
-  {# The long-running INSERT, rendered once: decide_action compares it with the running
+  {# The long-running INSERT, rendered once: enforce_checks compares it with the running
      statement's SQL on the skip path (the SQL logic check), and the 'main' statement below
      submits it. It names the yml columns and selects them from the model's SQL by name (dbt's
      get_select_subquery), so each value lands in the table column of the same name whatever
@@ -36,7 +36,10 @@
   {%- endset -%}
 
   -- TODO: Support altering table options without full refresh (ALTER TABLE ... SET).
-  {% set action = decide_action(existing_relation, recoverable=true, current_sql=insert_sql) %}
+  {% set plan = plan_action(existing_relation, recoverable=true) %}
+  {{ enforce_checks(plan, existing_relation, current_sql=insert_sql) }}
+  {{ prepare_action(plan.action, existing_relation) }}
+  {% set action = plan.action %}
   {% if action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
     {% call noop_statement('main', 'SKIP') %}{% endcall %}
@@ -47,14 +50,6 @@
 
   -- See comment above about calling hooks
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
-
-  {# dbt's contract check: the SELECT must return the yml `columns` by name,
-     count and type. It runs on 'restart' too, not just before the DDL: the
-     INSERT below names only the yml columns, and the drift check compares
-     the SELECT with the existing table, not with the yml. Without it, a
-     column dropped from the yml but still in the SELECT and the table would
-     be left out of the INSERT, and Flink would fill it with NULL. #}
-  {% do get_assert_columns_equivalent(sql) %}
 
   {% if action != 'restart' %}
     -- Create the table (transient DDL — gets '-ddl' suffix). On 'restart'
