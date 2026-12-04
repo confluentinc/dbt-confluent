@@ -13,7 +13,10 @@
 
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
-  {% if decide_action(existing_relation) == 'skip' %}
+  {% set plan = plan_action(existing_relation) %}
+  {{ enforce_checks(plan, existing_relation) }}
+  {{ prepare_action(plan.action, existing_relation) }}
+  {% if plan.action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
     {% call noop_statement('main', 'SKIP') %}{% endcall %}
     {{ ensure_tableflow_config(target_relation) }}

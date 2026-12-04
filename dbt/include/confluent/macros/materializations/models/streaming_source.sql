@@ -36,9 +36,12 @@
   {# Recovery is not safe for streaming_source: the CREATE statement also
      attaches the connector, and Flink doesn't support re-attaching to an
      existing table. Pass recoverable=false so a dead connector statement
-     surfaces as a SKIP (with a log line from decide_action) — user must
+     surfaces as a SKIP (with a log line from prepare_action) — user must
      run --full-refresh. Tracked as a follow-up to #32/#33. #}
-  {% if decide_action(existing_relation, has_select_query=false, recoverable=false) == 'skip' %}
+  {% set plan = plan_action(existing_relation, recoverable=false) %}
+  {{ enforce_checks(plan, existing_relation, has_select_query=false) }}
+  {{ prepare_action(plan.action, existing_relation) }}
+  {% if plan.action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
     {% call noop_statement('main', 'SKIP') %}{% endcall %}
     {{ ensure_tableflow_config(target_relation) }}
