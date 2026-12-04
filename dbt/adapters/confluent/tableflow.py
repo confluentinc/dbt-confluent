@@ -425,6 +425,14 @@ def create_tableflow_topic(
         raise DbtDatabaseError(f"Error enabling Tableflow for {relation}: {e}") from e
 
 
+def _require_identifier(relation: BaseRelation) -> str:
+    """The relation's table name, which the Tableflow API requires; a `BaseRelation`'s
+    `identifier` is merely Optional."""
+    if relation.identifier is None:
+        raise CompilationError(f"Tableflow requires a relation with an identifier, got {relation}")
+    return relation.identifier
+
+
 def _enable_retrying_while_exists(
     handle: Connection, relation: BaseRelation, desired: TableflowDesiredState
 ) -> TableflowTopic:
@@ -437,10 +445,11 @@ def _enable_retrying_while_exists(
     """
 
     started_at = time.monotonic()
+    table_name = _require_identifier(relation)
 
     def enable() -> TableflowTopic:
         return handle.get_tableflow_api().enable(
-            relation.identifier,
+            table_name,
             table_formats=desired.table_formats,
             storage=desired.storage,
             config=desired.config,
@@ -450,9 +459,7 @@ def _enable_retrying_while_exists(
         # Diagnostic only: show what the server says exists, so a stale record can be told
         # apart from a live one. Never lets a failing GET mask the conflict being handled.
         try:
-            state = json.dumps(
-                _describe_topic(handle.get_tableflow_api().get(relation.identifier))
-            )
+            state = json.dumps(_describe_topic(handle.get_tableflow_api().get(table_name)))
         except TableflowTopicNotFoundError:
             state = "GET found no Tableflow topic (404)"
         except ConfluentSqlError as e:
@@ -514,7 +521,7 @@ def patch_tableflow_topic(
         raise DbtDatabaseError(f"Error updating Tableflow for {relation}: {e}") from e
 
 
-def translate_table_formats(formats: object) -> list[str]:
+def translate_table_formats(formats: object) -> list[TableFormat]:
     """Validate and normalize `tableflow.table_formats` into the driver's wire
     list. Exact case, matching `storage.kind`/`error_handling.mode` --
     every `tableflow` discriminator is a thin passthrough of the API's
@@ -533,7 +540,10 @@ def translate_table_formats(formats: object) -> list[str]:
             "'tableflow.table_formats' is required and must be 'ICEBERG'/'DELTA' or a list of them."
         )
     try:
-        return normalize_table_formats(raw)
+        # confluent-sql-0.11-typing: drop this re-wrap once confluent-sql 0.11.x makes
+        # `normalize_table_formats` return `list[TableFormat]` instead of `list[str]`
+        # (see DRIVER_TYPING_ISSUES.md, issue 2).
+        return [TableFormat(f) for f in normalize_table_formats(raw)]
     except InterfaceError as e:
         raise CompilationError(f"'tableflow.table_formats' is invalid: {e}") from e
 
