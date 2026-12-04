@@ -125,6 +125,10 @@ class ConfluentRelation(BaseRelation):
     include_policy: Policy = field(
         default_factory=lambda: Policy(database=True, schema=True, identifier=True)
     )
+    # Flink doesn't require subquery aliases. With the default (True), `--empty` renders
+    # `(select ... limit 0) _dbt_limit_subq_<t>` right after the user's own alias on a ref
+    # (`{{ ref('x') }} alpha`), which is invalid SQL (#282).
+    require_alias: bool = False
 
     def quoted(self, identifier):
         # Flink SQL does not support backticks in identifiers, so raise an error instead
