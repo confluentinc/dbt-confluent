@@ -4,6 +4,12 @@ All notable changes to this dbt adapter will be documented in this file.
 
 <!-- towncrier release notes start -->
 
+## dbt-confluent 0.6.1 (2026-12-04)
+
+### Bugfixes
+
+- `dbt run --empty` / `dbt compile --empty` no longer append a generated `_dbt_limit_subq_*` alias after a user's own alias on a `ref()` or `source()`, which produced invalid SQL. ([#282](https://github.com/confluentinc/dbt-confluent/issues/282))
+
 ## dbt-confluent 0.6.0 (2026-11-20)
 
 ### Features
