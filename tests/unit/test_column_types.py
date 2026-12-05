@@ -77,6 +77,10 @@ SAYS_NOTHING_CAN_BE_CAST = "no YAML value can be cast"
 ADVISES_OMITTING = "omit"
 MENTIONS_EXPECT = "expect"
 SUGGESTS_CONTRACT = "contract"
+# The fragments the no-DDL-spelling error must contain; it must not borrow the constructed-type
+# error's `expect` / "YAML" / contract wording.
+SAYS_NO_DDL_SPELLING = "no Flink DDL spelling"
+SUGGESTS_CASTING = "Cast it to a supported type"
 
 
 @dataclass(frozen=True)
@@ -226,18 +230,31 @@ def test_constructed_type_error_is_a_compilation_error() -> None:
 
 
 @pytest.mark.parametrize("case", NO_DDL_SPELLING)
-def test_no_ddl_spelling_error_suggests_casting_in_the_query(case: Case) -> None:
+@pytest.mark.parametrize("nullable", [True, False])
+def test_no_ddl_spelling_error_suggests_casting_in_the_query(case: Case, nullable: bool) -> None:
     with pytest.raises(NoDdlSpellingError) as error:
-        castable_type(COLUMN, case.column_type())
+        castable_type(COLUMN, case.column_type(nullable))
 
     message = str(error.value)
     assert COLUMN in message
     assert case.root in message
-    assert "no Flink DDL spelling" in message
-    assert "cast" in message.lower()
+    assert SAYS_NO_DDL_SPELLING in message
+    assert SUGGESTS_CASTING in message
     assert "query" in message
-    assert "expect" not in message
-    assert "contract" not in message.lower()
+    assert MENTIONS_EXPECT not in message.lower()
+    assert SUGGESTS_CONTRACT not in message.lower()
+    assert "YAML" not in message
+
+
+@pytest.mark.parametrize("case", NO_DDL_SPELLING)
+def test_no_ddl_spelling_error_is_not_the_constructed_type_error(case: Case) -> None:
+    with pytest.raises(NoDdlSpellingError) as error:
+        castable_type(COLUMN, case.column_type())
+
+    assert not isinstance(error.value, UnsupportedColumnTypeError)
+    message = str(error.value)
+    assert SAYS_NOTHING_CAN_BE_CAST not in message
+    assert ADVISES_OMITTING not in message
 
 
 def test_unknown_type_root_is_a_value_error() -> None:
