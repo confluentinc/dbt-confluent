@@ -439,13 +439,13 @@ new one:
   reads the rebuilt table's rows from the start. A stateful one, such as an aggregation, counts them
   again, and an append-only sink gets them twice.
 - Queries against the table, including through a `view`, fail while it's being rebuilt.
-- With `tableflow` configured, Tableflow is disabled before the drop and enabled again afterwards.
+- With `tableflow` configured, Tableflow is disabled before the drop and enabled again afterward.
 
 `--full-refresh` and the model's `full_refresh` config don't change any of this; a `table` rebuilds
-either way. The one exception is a Flink materialized table under the model's name (the model was a
-[`materialized_table`](#materialized-table)): a plain run fails, and `--full-refresh` (or
-`full_refresh: true`) drops it and builds the regular table. See
-[Switching Materializations](#materialized-table-switching-materializations).
+either way. The one exception is a model that switches from `materialized_table` to `table`. A
+plain run fails rather than replacing the existing materialized table; run with `--full-refresh`
+(or set `full_refresh: true`) to drop it and build the regular table. See [Switching
+Materializations](#materialized-table-switching-materializations).
 
 #### Table: Statements Emitted
 
@@ -1050,7 +1050,7 @@ Background on adapter behavior that spans multiple materializations.
 **Scope:** this only applies to [`streaming_table`](#streaming-table) and
 [`streaming_source`](#streaming-source), the materializations that still use a
 drop-and-recreate-or-skip lifecycle. [`table`](#table) rebuilds on every run (see [Table: Rebuild
-Behavior](#table-rebuild-behavior)), so it has nothing to check.
+Behavior](#table-rebuild-behavior)), so schema drift detection is not run for it.
 [`materialized_table`](#materialized-table) doesn't use this at all; Flink reconciles the table
 definition natively instead (see [Evolution / State
 Impact](#materialized-table-evolution--state-impact)), which is the direction this adapter is
