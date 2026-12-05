@@ -16,6 +16,8 @@ from dbt.tests.fixtures.project import TestProjInfo
 from dbt.tests.util import run_dbt
 from tests.functional.adapter.fixtures import ConfluentFixtures
 from tests.functional.adapter.test_unit_tested_model_columns import (
+    GIVEN_ROW,
+    SOURCE,
     _TestedModelColumnsTest,
     is_fixture_check,
     schema_yml,
@@ -63,6 +65,33 @@ models:
         self, project: TestProjInfo, model: str
     ) -> None:
         self.run_unit_tests(f"test_{model}")
+
+
+class TestEmptyExpectChecksNoColumn(_TestedModelColumnsTest):
+    """With no `expect` rows nothing is cast, so the ARRAY and MAP columns are not checked either."""
+
+    EMPTY = "tut_empty_expect"
+    MODELS = {
+        f"{EMPTY}.sql": view_model(UNSUPPORTED_COLUMNS_SELECT) + "where val > 100\n"  # no rows out
+    }
+    SCHEMA_YML = f"""
+unit_tests:
+  - name: test_{EMPTY}
+    model: {EMPTY}
+    given:
+      - input: ref('{SOURCE}')
+        rows:
+          - {GIVEN_ROW}
+    expect:
+      rows: []
+"""
+
+    def test_passes_when_the_model_returns_no_rows(self, project: TestProjInfo) -> None:
+        results = run_dbt(["test", "--select", "test_type:unit"])
+
+        (result,) = results
+        assert result.node.name == f"test_{self.EMPTY}"
+        assert result.status == "pass"
 
 
 PK_SOURCE = "tut_pk_source"
