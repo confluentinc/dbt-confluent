@@ -433,8 +433,10 @@ only some tables, limit the run with `--select` (for example
 Each rebuild permanently deletes the table's backing Kafka topic and all of its data, and creates a
 new one:
 
-- Flink has no table `RENAME` or `CREATE OR REPLACE`, so the old table is dropped before the new one
-  is built. If the build fails, the run fails and no table exists until a later run succeeds.
+- Flink has no table `RENAME` or `CREATE OR REPLACE`, so the old table is dropped before the new
+  one is built. If the build fails, the run fails and the old table's data is gone. A query Flink
+  rejects up front, such as bad SQL or a contract that no longer matches, leaves no table. A query
+  that fails while it runs leaves an empty table behind. A later successful run rebuilds it.
 - A running statement that reads the table, such as a `streaming_table`'s INSERT, keeps running and
   reads the rebuilt table's rows from the start. A stateful one, such as an aggregation, counts them
   again, and an append-only sink gets them twice.

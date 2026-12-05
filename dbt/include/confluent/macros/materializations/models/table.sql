@@ -16,7 +16,9 @@
   {# Every run rebuilds the table: whatever is under this name is dropped, then
      the CTAS below creates it again, as dbt's own `table` does. Flink has no
      table RENAME or CREATE OR REPLACE, so there's no build-then-swap: if the
-     CTAS fails, no table is left until a later run succeeds. The one exception
+     CTAS fails, the old data is gone until a later run succeeds. A query Flink
+     rejects up front leaves no table; one that fails at run time leaves an
+     empty one. The one exception
      is a Flink materialized table (the model switched from
      `materialized_table`), which takes --full-refresh to replace, mirroring
      materialized_table's guard for the opposite switch. A view can't be one,
