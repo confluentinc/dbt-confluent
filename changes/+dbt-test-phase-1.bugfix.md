@@ -1,0 +1,1 @@
+Unit tests no longer break on a tested model that has its own `with` clause: only the fixture CTEs that dbt injects are removed, and the model's own CTEs are kept. `sqlparse` is now a direct dependency.

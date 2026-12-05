@@ -14,21 +14,21 @@
 
   {# Parse CTEs and extract main query in Python #}
   {%- set parsed = adapter.parse_unit_test_ctes(model['extra_ctes'], sql) -%}
-  {%- set main_sql = parsed['main_sql'] -%}
+  {%- set main_sql = parsed.main_sql -%}
 
   {# For each CTE, create a real table with fixture data #}
-  {%- for cte in parsed['ctes'] -%}
-    {%- set original_relation = adapter.get_relation(this.database, this.schema, cte['original_identifier']) -%}
+  {%- for cte in parsed.ctes -%}
+    {%- set original_relation = adapter.get_relation(this.database, this.schema, cte.original_identifier) -%}
     {%- if not original_relation -%}
       {%- do exceptions.raise_compiler_error(
             "The original relation referenced in tests does not exist: "
-            ~ this.database ~ '.' ~ this.schema ~ '.' ~ cte['original_identifier']
+            ~ this.database ~ '.' ~ this.schema ~ '.' ~ cte.original_identifier
         ) -%}
     {%- endif -%}
     {%- set temp_relation = api.Relation.create(
         database=this.database,
         schema=this.schema,
-        identifier=cte['cte_name'],
+        identifier=cte.cte_name,
         type='table'
     ) -%}
 
@@ -47,7 +47,7 @@
     {%- endcall %}
 
     {% call statement('insert_' ~ loop.index) -%}
-      INSERT INTO {{ temp_relation }} {{ cte['body'] }}
+      INSERT INTO {{ temp_relation }} {{ cte.body }}
     {%- endcall %}
   {%- endfor -%}
 
