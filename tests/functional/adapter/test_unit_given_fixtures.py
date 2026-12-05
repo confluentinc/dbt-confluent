@@ -114,3 +114,59 @@ class TestAliasedGivenInputModel(ConfluentFixtures):
             f"__dbt__cte__{physical_name(ALIASED_UPSTREAM)}",
         )
 
+
+WATERMARK_SOURCE = "ugf_watermark_source"
+# The live input declares an event-time attribute: a windowed query over it cannot be planned
+# unless the fixture's temp table keeps that watermark.
+WATERMARK_SOURCE_SQL = """
+{{ config(
+    materialized='streaming_source',
+    connector='faker',
+    with={'rows-per-second': '100', 'number-of-rows': '10'}
+) }}
+id BIGINT,
+event_time TIMESTAMP(3),
+WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND
+"""
+
+# No contract, so the unit test's dry run plans the windowed query over the temp table.
+WINDOWED_MODEL = "ugf_windowed_model"
+WINDOWED_MODEL_SQL = f"""
+{{{{ config(materialized='view') }}}}
+select window_start, window_end, count(*) as cnt
+from table(tumble(table {{{{ ref('{WATERMARK_SOURCE}') }}}}, descriptor(event_time), interval '1' minute))
+group by window_start, window_end
+"""
+
+# Two rows fall in the 10:00 window; the third advances the watermark past its end.
+WINDOWED_SCHEMA_YML = f"""
+unit_tests:
+  - name: test_{WINDOWED_MODEL}
+    model: {WINDOWED_MODEL}
+    given:
+      - input: ref('{WATERMARK_SOURCE}')
+        rows:
+          - {{id: 1, event_time: '2024-01-01 10:00:10'}}
+          - {{id: 2, event_time: '2024-01-01 10:00:20'}}
+          - {{id: 3, event_time: '2024-01-01 10:02:00'}}
+    expect:
+      rows:
+        - {{window_start: '2024-01-01 10:00:00', window_end: '2024-01-01 10:01:00', cnt: 2}}
+"""
+
+
+class TestGivenInputKeepsItsWatermark(ConfluentFixtures):
+    @pytest.fixture(scope="class", autouse=True)
+    def models(self) -> Iterator[dict[str, str]]:
+        yield {
+            f"{WATERMARK_SOURCE}.sql": WATERMARK_SOURCE_SQL,
+            f"{WINDOWED_MODEL}.sql": WINDOWED_MODEL_SQL,
+            "schema.yml": WINDOWED_SCHEMA_YML,
+        }
+
+    def test_windowed_model_passes_over_the_stubbed_input(self, project: TestProjInfo) -> None:
+        run_dbt(["run", "--select", WATERMARK_SOURCE])
+
+        run_dbt(["test", "--select", "test_type:unit"])
+
+        assert_tables_absent(project, f"__dbt__cte__{physical_name(WATERMARK_SOURCE)}")
