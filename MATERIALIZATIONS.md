@@ -70,7 +70,7 @@ The table below summarizes all materializations supported by the dbt-confluent a
 | [`materialized_table`](#materialized-table) | Declarative `CREATE OR ALTER MATERIALIZED TABLE`. The standard materialization for continuous stream processing | Streaming |
 | [`streaming_table`](#streaming-table) | DDL plus a long-running `INSERT INTO ... SELECT`. The precursor to [`materialized_table`](#materialized-table). | Streaming |
 | [`streaming_source`](#streaming-source) | A connector-backed source table, e.g. `faker`. | Streaming |
-| [`table`](#table) | One-shot `CREATE TABLE ... AS SELECT` (CTAS). | Snapshot |
+| [`table`](#table) | One-shot `CREATE TABLE ... AS SELECT` (CTAS), rebuilt on every run. | Snapshot |
 | [`view`](#view) | A named query inlined into consumers, not a persisted result. | Inherited |
 | [`ephemeral`](#ephemeral) | Standard dbt CTE fragment. | Inherited |
 | [`function`](#function) | A Java/Python user-defined function. | n/a |
@@ -416,24 +416,45 @@ concept page for the underlying execution model.
 | Config | Description |
 |---|---|
 | `distributed_by` | See [Distributed By](#distributed-by). |
-| `on_schema_drift` | See [Schema Drift Detection](#schema-drift-detection). |
+| `on_schema_drift` | Accepted, but has no effect: `table` doesn't run drift detection. |
 | `statement_name` | See [Deterministic Statement Names](#deterministic-statement-names). |
 | `compute_pool_id` | See [Compute Pool](#compute-pool). |
 | `tableflow` | See [Tableflow](#tableflow). |
 | `ignore_unsupported_config` | See [Validation](#validation). |
 
-#### Table: Schema Drift / Reconciliation Behavior
+#### Table: Rebuild Behavior
 
-If the table already exists and `--full-refresh` is not specified, `table` skips creation after
-running [schema drift detection](#schema-drift-detection) (columns and `distributed_by`).
-Use `--full-refresh` to drop and recreate the table.
-This permanently deletes the backing Kafka topic and all of its data.
+Every run rebuilds the table, as dbt's own `table` materialization does: whatever exists under the
+model's name is dropped, then the `CREATE TABLE ... AS SELECT` runs again. A change to the model's
+SQL, columns or `distributed_by` takes effect on the next run, without `--full-refresh`. To rebuild
+only some tables, limit the run with `--select` (for example
+`dbt run --select state:modified --state path/to/previous/artifacts`).
+
+Each rebuild permanently deletes the table's backing Kafka topic and all of its data, and creates a
+new one:
+
+- Flink has no table `RENAME` or `CREATE OR REPLACE`, so the old table is dropped before the new
+  one is built. If the build fails, the run fails and the old table's data is gone. A query Flink
+  rejects up front, such as bad SQL or a contract that no longer matches, leaves no table. A query
+  that fails while it runs leaves an empty table behind. A later successful run rebuilds it.
+- A running statement that reads the table, such as a `streaming_table`'s INSERT, keeps running and
+  reads the rebuilt table's rows from the start. A stateful one, such as an aggregation, counts them
+  again, and an append-only sink gets them twice.
+- Queries against the table, including through a `view`, fail while it's being rebuilt.
+- With `tableflow` configured, Tableflow is disabled before the drop and enabled again afterward.
+
+`--full-refresh` and the model's `full_refresh` config don't change any of this; a `table` rebuilds
+either way. The one exception is a model that switches from `materialized_table` to `table`. A
+plain run fails rather than replacing the existing materialized table; run with `--full-refresh`
+(or set `full_refresh: true`) to drop it and build the regular table. See [Switching
+Materializations](#materialized-table-switching-materializations).
 
 #### Table: Statements Emitted
 
-`table` submits a single statement:
+On every run, `table` drops the existing table, if any, then submits the CTAS:
 
 ```sql
+DROP TABLE IF EXISTS <relation>
 CREATE TABLE <relation> [DISTRIBUTED BY (...)] AS (<model SELECT>)
 ```
 
@@ -832,10 +853,11 @@ That table can be [queried by external engines](https://docs.confluent.io/cloud/
 A Tableflow configuration can be added to any materialization that owns a real Kafka-backed table ([`table`](#table), [`streaming_table`](#streaming-table), [`streaming_source`](#streaming-source), [`materialized_table`](#materialized-table)) and supports the following fields:
 
 Tableflow is reconciled on every run. The adapter creates it when it is absent, patches changes in
-place when possible, and disables and re-enables it when a storage change requires recreation.
-Removing the `tableflow` config does not disable existing Tableflow; use `--full-refresh` or the
-adapter's lifecycle operation to disable it. If Tableflow is in `FAILED`, the run warns about that
-state even when there is no configuration patch to send.
+place when possible, and disables and re-enables it when a storage change requires recreation. A
+[`table`](#table) is rebuilt on every run, so its Tableflow is disabled before the drop and enabled
+again on the new table each run. Removing the `tableflow` config does not disable existing
+Tableflow; use `--full-refresh` or the adapter's lifecycle operation to disable it. If Tableflow is
+in `FAILED`, the run warns about that state even when there is no configuration patch to send.
 
 <table>
 <tr><th>Field</th><th>Description</th></tr>
@@ -1027,12 +1049,13 @@ Background on adapter behavior that spans multiple materializations.
 
 ### Schema Drift Detection
 
-**Scope:** this only applies to [`table`](#table),
-[`streaming_table`](#streaming-table), and
+**Scope:** this only applies to [`streaming_table`](#streaming-table) and
 [`streaming_source`](#streaming-source), the materializations that still use a
-drop-and-recreate-or-skip lifecycle. [`materialized_table`](#materialized-table)
-doesn't use this at all; Flink reconciles the table definition natively instead (see [Evolution /
-State Impact](#materialized-table-evolution--state-impact)), which is the direction this adapter is
+drop-and-recreate-or-skip lifecycle. [`table`](#table) rebuilds on every run (see [Table: Rebuild
+Behavior](#table-rebuild-behavior)), so schema drift detection is not run for it.
+[`materialized_table`](#materialized-table) doesn't use this at all; Flink reconciles the table
+definition natively instead (see [Evolution / State
+Impact](#materialized-table-evolution--state-impact)), which is the direction this adapter is
 moving toward. `view` and `ephemeral` have no persistent schema to check.
 
 When a table already exists and `--full-refresh` is not specified, the adapter performs drift detection before skipping creation.
@@ -1043,13 +1066,13 @@ To rebuild the model to reflect the local configuration, use `--full-refresh` to
 
 Drift detection also detects when the existing relation is a **materialized table** (a reverse materialization switch) and fails with dedicated guidance instead of a drift list; see [Switching materializations](#materialized-table-switching-materializations). (`materialized_table` models themselves do not use drift detection; Flink reconciles the re-asserted definition instead. See [Materialized Table](#materialized-table).)
 
-To check a `table` or `streaming_table`, the adapter submits two Flink `sql.dry-run` statements: the model's SELECT, and `SELECT * FROM` the existing table. Flink validates and plans each query and answers with its result schema without running it or storing a statement, so there is nothing to clean up. The adapter compares the two schemas' column types as Flink reports them, with two adjustments for what a table stores. Top-level nullability is ignored, so, for example, a `streaming_table` column declared `not_null` in yml and fed by a nullable source column doesn't drift. And the model's `CHAR` or `VARCHAR` MAP keys and `MULTISET` elements pass if they fit in the table's, ignoring nullability: a `VARCHAR` at least as long, or the same `CHAR`. An Avro or JSON table (the default) stores any string key or element as `VARCHAR(2147483647) NOT NULL`, which every one fits in, while a Protobuf table (`'value.format' = 'proto-registry'`) keeps the declared type. So on a Protobuf table a longer `VARCHAR` key or element, or a different `CHAR` length, is drift, but a shorter `VARCHAR` isn't reported, since the table still holds every value; run with `--full-refresh` to rebuild the table with the new type. Nullability inside an `ARRAY`, `MULTISET`, `MAP` or `ROW` is compared, except at a string MAP key or `MULTISET` element. A column that `SELECT *` doesn't return, such as a `VIRTUAL` metadata column added to the table by hand, isn't compared. Before the dry-runs, the adapter issues one `UNION ALL` query against `INFORMATION_SCHEMA.TABLES` and `TABLE_OPTIONS` for the existing table's WITH options and distribution (adding its distribution columns from `INFORMATION_SCHEMA.COLUMNS` when `distributed_by` is set), so a Flink materialized table, or a table dropped outside dbt, gets its own error before any dry-run is submitted.
+To check a `streaming_table`, the adapter submits two Flink `sql.dry-run` statements: the model's SELECT, and `SELECT * FROM` the existing table. Flink validates and plans each query and answers with its result schema without running it or storing a statement, so there is nothing to clean up. The adapter compares the two schemas' column types as Flink reports them, with two adjustments for what a table stores. Top-level nullability is ignored, so, for example, a `streaming_table` column declared `not_null` in yml and fed by a nullable source column doesn't drift. And the model's `CHAR` or `VARCHAR` MAP keys and `MULTISET` elements pass if they fit in the table's, ignoring nullability: a `VARCHAR` at least as long, or the same `CHAR`. An Avro or JSON table (the default) stores any string key or element as `VARCHAR(2147483647) NOT NULL`, which every one fits in, while a Protobuf table (`'value.format' = 'proto-registry'`) keeps the declared type. So on a Protobuf table a longer `VARCHAR` key or element, or a different `CHAR` length, is drift, but a shorter `VARCHAR` isn't reported, since the table still holds every value; run with `--full-refresh` to rebuild the table with the new type. Nullability inside an `ARRAY`, `MULTISET`, `MAP` or `ROW` is compared, except at a string MAP key or `MULTISET` element. A column that `SELECT *` doesn't return, such as a `VIRTUAL` metadata column added to the table by hand, isn't compared. Before the dry-runs, the adapter issues one `UNION ALL` query against `INFORMATION_SCHEMA.TABLES` and `TABLE_OPTIONS` for the existing table's WITH options and distribution (adding its distribution columns from `INFORMATION_SCHEMA.COLUMNS` when `distributed_by` is set), so a Flink materialized table, or a table dropped outside dbt, gets its own error before any dry-run is submitted.
 
-**Known limitation.** For a `streaming_table` built from yml `columns`, or a `table` with an enforced contract, the check compares the SELECT's column types with the table's, not with the yml `data_type` values. So a SELECT type that differs from the yml type, such as a `DECIMAL(10, 2)` expression for a `decimal(12,2)` column, reports drift on every re-run even though the INSERT would accept it. The one exception is a `CHAR(n)` or `BINARY(n)` column, such as a string or binary literal, for a `string`/`varchar` or `bytes`/`varbinary` column: it matches, as it does in dbt's contract check. dbt's own contract check ignores type parameters, so it doesn't catch the DECIMAL mismatch either, and a change to a yml `data_type` alone isn't detected, except when a `streaming_table`'s INSERT is re-submitted: dbt's contract check then catches it, unless only the type's parameters changed. The temp-table check behaved the same way.
+**Known limitation.** For a `streaming_table`, which is built from yml `columns`, the check compares the SELECT's column types with the table's, not with the yml `data_type` values. So a SELECT type that differs from the yml type, such as a `DECIMAL(10, 2)` expression for a `decimal(12,2)` column, reports drift on every re-run even though the INSERT would accept it. The one exception is a `CHAR(n)` or `BINARY(n)` column, such as a string or binary literal, for a `string`/`varchar` or `bytes`/`varbinary` column: it matches, as it does in dbt's contract check. dbt's own contract check ignores type parameters, so it doesn't catch the DECIMAL mismatch either, and a change to a yml `data_type` alone isn't detected, except when a `streaming_table`'s INSERT is re-submitted: dbt's contract check then catches it, unless only the type's parameters changed. The temp-table check behaved the same way.
 
-The dry-runs evaluate the SELECTs in the mode the model is built in, whatever the profile's or the model's `execution_mode`: snapshot for `table` (its `CREATE TABLE ... AS SELECT` runs in `snapshot_ddl`), and `streaming_query` for `streaming_table` (its `INSERT` runs as a streaming query). So a `table` whose SELECT only works as a streaming query fails the drift check, just as its `--full-refresh` fails. A dry-run that fails (for example, invalid SQL) fails the run.
+The dry-runs evaluate the SELECT in `streaming_query` mode, the mode a `streaming_table`'s INSERT runs in, whatever the profile's or the model's `execution_mode`. A dry-run that fails (for example, invalid SQL) fails the run.
 
-The adapter falls back to a short-lived temporary table (named `__dbt_tmp_schema_check_<model>`) where the dry-runs can't stand in for it: for `streaming_source`, whose column definitions aren't a SELECT, and when a dry-run reports no result schema or duplicate column names. The fallback compares `INFORMATION_SCHEMA` `FULL_DATA_TYPE` values, as before, against a temp table in the default (Avro) format, so on that path a Protobuf table's string MAP key or `MULTISET` element still reports drift. For `table` and `streaming_table`, the temp table is created from the model's SELECT query; for `streaming_source`, from the model's column definitions (without the connector). The metadata query described above runs first on this path too; after the temp table is created, a second query reads the temp table's and the existing table's columns from `INFORMATION_SCHEMA.COLUMNS`. The temp table is dropped in the adapter's post-model hook, which dbt invokes even when the materialization fails (e.g. when drift is detected), so a run that raises after creating the temp table doesn't leak it. As a backstop for runs that die hard (killed process, lost connectivity) before the hook runs, the temp table name is deterministic per model and the next drift check reclaims any leftover: the fallback drops it before creating a new one, and the dry-run path schedules it for dropping in the post-model hook.
+The adapter falls back to a short-lived temporary table (named `__dbt_tmp_schema_check_<model>`) where the dry-runs can't stand in for it: for `streaming_source`, whose column definitions aren't a SELECT, and when a dry-run reports no result schema or duplicate column names. The fallback compares `INFORMATION_SCHEMA` `FULL_DATA_TYPE` values, as before, against a temp table in the default (Avro) format, so on that path a Protobuf table's string MAP key or `MULTISET` element still reports drift. For `streaming_table`, the temp table is created from the model's SELECT query; for `streaming_source`, from the model's column definitions (without the connector). The metadata query described above runs first on this path too; after the temp table is created, a second query reads the temp table's and the existing table's columns from `INFORMATION_SCHEMA.COLUMNS`. The temp table is dropped in the adapter's post-model hook, which dbt invokes even when the materialization fails (e.g. when drift is detected), so a run that raises after creating the temp table doesn't leak it. As a backstop for runs that die hard (killed process, lost connectivity) before the hook runs, the temp table name is deterministic per model and the next drift check reclaims any leftover: the fallback drops it before creating a new one, and the dry-run path schedules it for dropping in the post-model hook.
 
 #### Configuration
 
@@ -1057,7 +1080,7 @@ Control drift detection behavior with the `on_schema_drift` config:
 
 ```sql
 {{ config(
-    materialized='table',
+    materialized='streaming_table',
     on_schema_drift='fail'  -- 'fail' (default) or 'ignore'
 ) }}
 ```
@@ -1077,7 +1100,7 @@ select * from {{ ref('source') }}
 ```
 
 #### Column Drift
-- **table, streaming_table**: Compares the existing table's column names and data types with the SELECT query's, both resolved by dry-runs (or, with the temp-table fallback, from `INFORMATION_SCHEMA`). Raises an error if columns are added, removed, renamed, or if data types change. Column reordering is allowed: a `streaming_table`'s INSERT writes its columns by name (see [Streaming Table](#streaming-table)), and a `table` keeps its existing column order until it's rebuilt.
+- **streaming_table**: Compares the existing table's column names and data types with the SELECT query's, both resolved by dry-runs (or, with the temp-table fallback, from `INFORMATION_SCHEMA`). Raises an error if columns are added, removed, renamed, or if data types change. Column reordering is allowed: a `streaming_table`'s INSERT writes its columns by name (see [Streaming Table](#streaming-table)).
 - **streaming_source**: Compares existing column names and data types with the column definitions in the model SQL. Raises an error if columns are added, removed, renamed, or if data types change. Uses a temporary table to infer schema from SQL column definitions.
 
 #### Distribution Drift
@@ -1154,8 +1177,8 @@ doesn't match what dbt would submit now fails its first run after the upgrade: f
 edited without `--full-refresh`, one deployed before 0.5.0 (its INSERT had a different form), or
 one adopted with different SQL.
 
-`table` models don't detect query logic changes: their statement is gone once the snapshot
-finishes, so there's nothing to compare. Use `--full-refresh` after changing a `table`'s logic.
+A `table` rebuilds on every run (see [Table: Rebuild Behavior](#table-rebuild-behavior)), so a
+change to its logic takes effect on the next run.
 
 #### When Drift is Detected
 If drift is detected, the run will fail with a compilation error. Use `--full-refresh` to drop and recreate the table with the new schema or options. For SQL logic drift on a `streaming_table`, see [Query Logic Changes](#query-logic-changes).
@@ -1192,7 +1215,7 @@ Override the generated name with the `statement_name` config:
 
 #### Statement Lifecycle
 
-On `--full-refresh`, the adapter deletes existing statements before dropping and recreating the table. When no relation exists, orphaned statements are also cleaned up.
+On `--full-refresh`, and for `table` on every run, the adapter deletes existing statements before dropping and recreating the table. When no relation exists, orphaned statements are also cleaned up.
 
 For `streaming_table`, the adapter additionally checks the long-running INSERT statement on every re-run. If the statement is missing (e.g. the process crashed between DDL and DML, or the statement was deleted externally) or in a terminal phase (`COMPLETED`, `STOPPED`, `FAILED`, `DELETED`), `dbt run` resubmits **only the INSERT** under the same deterministic name. The table and its topic state are preserved, and no `--full-refresh` is required. A `RUNNING` statement, in-flight transitions (`PENDING`, `STOPPING`, `DELETING`), and `DEGRADED` are treated as healthy: the adapter does not interrupt them.
 
