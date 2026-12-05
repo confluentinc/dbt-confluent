@@ -21,7 +21,8 @@ Contract the implementation follows:
     `ARRAY<INT>`, `TIMESTAMP(3) WITH LOCAL TIME ZONE`, no top-level NOT NULL). No castability
     check runs, so ARRAY/MAP/ROW/MULTISET/interval/RAW columns never raise. The label is NOT a
     valid CAST target in general, so unit.sql must only ever cast `expect` columns.
-- With empty `expect_columns`, every column is strict.
+- With empty `expect_columns` (the `expect` has no rows), nothing is cast, so NO column is checked:
+  every column is display-only, exactly like an unnamed column above, and never raises.
 """
 
 import inspect
@@ -81,7 +82,7 @@ def test_returns_every_column_in_order_with_quoted_name_and_castable_type(
         ],
     )
 
-    columns = adapter.get_tested_model_columns(MAIN_SQL, NO_EXPECT_COLUMNS)
+    columns = adapter.get_tested_model_columns(MAIN_SQL, ["id", "ts", "ltz", "price"])
 
     assert all(isinstance(c, ConfluentColumn) for c in columns)
     assert [(c.name, c.quoted, c.data_type) for c in columns] == [
@@ -126,7 +127,7 @@ def test_constructed_type_is_rejected_with_the_column_named(adapter: ConfluentAd
     )
 
     with pytest.raises(UnsupportedColumnTypeError, match="tags"):
-        adapter.get_tested_model_columns(MAIN_SQL, NO_EXPECT_COLUMNS)
+        adapter.get_tested_model_columns(MAIN_SQL, ["tags"])
 
 
 # --- Narrowing to `expect` columns ---
@@ -210,13 +211,21 @@ def test_expect_names_match_case_insensitively(adapter: ConfluentAdapter) -> Non
         adapter.get_tested_model_columns(MAIN_SQL, ["TAGS"])
 
 
-def test_without_expect_columns_a_constructed_column_is_rejected(
+def test_without_expect_columns_every_column_is_display_only_and_none_raises(
     adapter: ConfluentAdapter,
 ) -> None:
-    dry_run_reports(adapter, [ID_COLUMN, MAP_COLUMN])
+    """With no expect rows nothing is cast, so there is nothing to check a type against."""
+    dry_run = dry_run_reports(adapter, [ID_COLUMN, LTZ_COLUMN, ARRAY_COLUMN, MAP_COLUMN])
 
-    with pytest.raises(UnsupportedColumnTypeError, match="attrs"):
-        adapter.get_tested_model_columns(MAIN_SQL, NO_EXPECT_COLUMNS)
+    columns = adapter.get_tested_model_columns(MAIN_SQL, NO_EXPECT_COLUMNS)
+
+    assert data_types(columns) == {
+        "id": "BIGINT",
+        "ltz": "TIMESTAMP(3) WITH LOCAL TIME ZONE",  # a display label, not the castable type
+        "tags": "ARRAY<INT>",
+        "attrs": "MAP<VARCHAR(2147483647) NOT NULL, INT>",
+    }
+    dry_run.assert_called_once()
 
 
 def test_not_null_is_stripped_from_the_castable_type_of_an_expect_column(
