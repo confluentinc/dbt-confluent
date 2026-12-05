@@ -828,12 +828,14 @@ class ConfluentAdapter(SQLAdapter):
 
         Run after the fixture temp tables exist, since `main_sql` reads them. Nothing about the
         deployed model, its alias or its contract is consulted, so the model needn't be built.
-        Each column's `data_type` is a type `CAST` accepts (`column_types.castable_type`), and
-        every column is checked, whatever `expect_columns` names.
+        A column named in `expect_columns` (matched case-insensitively; empty means all) is strict:
+        its `data_type` is a type `CAST` accepts (`column_types.castable_type`). Any other column
+        is display-only: its `data_type` is `display_type`'s label, not a CAST target, and its type
+        isn't checked, so the unit test macro must only cast `expect_columns`.
 
         Raises:
-            UnsupportedColumnTypeError, NoDdlSpellingError: for a column whose type can't be
-                cast to.
+            UnsupportedColumnTypeError, NoDdlSpellingError: for an `expect_columns` column whose
+                type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
         schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
@@ -841,10 +843,16 @@ class ConfluentAdapter(SQLAdapter):
             raise DbtDatabaseError(
                 f"The dry run of the unit test's query reported no columns: {main_sql}"
             )
+        strict = {name.lower() for name in expect_columns}
         return [
             cast(
                 ConfluentColumn,
-                ConfluentColumn.create(column.name, castable_type(column.name, column.type)),
+                ConfluentColumn.create(
+                    column.name,
+                    castable_type(column.name, column.type)
+                    if not strict or column.name.lower() in strict
+                    else display_type(column.type),
+                ),
             )
             for column in schema.columns
         ]
