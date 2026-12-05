@@ -32,8 +32,8 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
-from .column_types import castable_type
-from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
+from .column_types import castable_type, reject_supplied_constructed_columns
+from .cte import ParsedUnitTestCtes, fixture_supplied_columns, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
@@ -819,6 +819,25 @@ class ConfluentAdapter(SQLAdapter):
 
         # Filter using the base adapter's method
         return self._catalog_filter_table(table, used_schemas)
+
+    @available
+    def check_fixture_columns(self, fixture_relation: BaseRelation, body: str) -> None:
+        """Reject a `given` fixture whose rows supply a value for a CONSTRUCTED-type column.
+
+        Run after `CREATE TABLE <fixture_relation> LIKE ...` and before the INSERT. The dry run of
+        the empty fixture table is skipped when no row supplies any column.
+
+        Raises:
+            UnsupportedColumnTypeError: naming the column and its type.
+        """
+        supplied = fixture_supplied_columns(body)
+        if not supplied:
+            return
+        schema = self.connections.dry_run_schema(
+            f"select * from {fixture_relation}", execution_mode="snapshot"
+        )
+        if schema is not None:
+            reject_supplied_constructed_columns(schema.columns, supplied)
 
     @available
     def get_tested_model_columns(
