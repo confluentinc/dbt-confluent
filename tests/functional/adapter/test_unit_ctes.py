@@ -9,6 +9,7 @@ from dbt.tests.fixtures.project import TestProjInfo
 from dbt.tests.util import run_dbt
 from tests.functional.adapter._helpers import assert_tables_absent
 from tests.functional.adapter.fixtures import ConfluentFixtures
+from tests.functional.adapter.isolation import physical_name
 
 SOURCE_NAMES = ["cte_src_a", "cte_src_b", "cte_src_c"]
 
@@ -92,10 +93,6 @@ unit_tests:
 
 
 class _UnitCteTest(ConfluentFixtures):
-    # The unit materialization looks the tested model up by name, not alias, so
-    # these models cannot be aliased; their names are module-specific instead.
-    NAMESPACE_RELATIONS = False
-
     MODEL_NAME: str
     MODEL_SQL: str
     GIVEN_SOURCES: list[str]  # the sources the unit test stubs, shared with SCHEMA_YML
@@ -109,18 +106,13 @@ class _UnitCteTest(ConfluentFixtures):
             "schema.yml": self.SCHEMA_YML,
         }
 
-    @pytest.fixture(scope="class", autouse=True)
-    def custom_clean_up(self, project: TestProjInfo) -> Iterator[None]:
-        yield
-        for name in [*SOURCE_NAMES, self.MODEL_NAME]:
-            project.run_sql(f"drop table if exists {name}")
-            project.run_sql(f"drop view if exists {name}")
-
     def test_unit_test_passes(self, project: TestProjInfo) -> None:
         run_dbt(["run"])
         run_dbt(["test", "--select", "test_type:unit"])
         # Every fixture CTE this test stubbed was backed by a temp table, cleaned up afterwards
-        assert_tables_absent(project, *[f"__dbt__cte__{n}" for n in self.GIVEN_SOURCES])
+        assert_tables_absent(
+            project, *[f"__dbt__cte__{physical_name(n)}" for n in self.GIVEN_SOURCES]
+        )
 
 
 class TestOneOwnCte(_UnitCteTest):
