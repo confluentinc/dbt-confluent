@@ -9,7 +9,7 @@ Contract the implementation follows:
 - Returns one `ConfluentColumn` per column the dry run reports, in the dry run's order, built
   with `ConfluentColumn.create(name, castable_type(name, type))`. So `.name` is the column name,
   `.quoted` its backtick-quoted name, and `.data_type` the strictly castable type (a valid
-  `CAST` target: `column_types.render_type` with NOT NULL stripped, e.g. `TIMESTAMP(3)`).
+  `CAST` target: `column_types.get_ddl_type` with NOT NULL stripped, e.g. `TIMESTAMP(3)`).
   The macro builds its name -> type and name -> quoted maps from `.name`, `.data_type`, `.quoted`.
 - Narrowing to `expect_columns` (matched case-insensitively, since unit.sql lowercases the
   `expect` keys and the dry run may spell a name differently):

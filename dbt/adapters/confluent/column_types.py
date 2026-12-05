@@ -98,8 +98,9 @@ def strip_not_null(rendered: str) -> str:
     return rendered.removesuffix(_NOT_NULL)
 
 
-def castable_type(column: str, column_type: ColumnTypeDefinition) -> str:
-    """The type an `expect` column is cast to. Raises for a type that can't be."""
+def get_ddl_type(column: str, column_type: ColumnTypeDefinition) -> str:
+    """The DDL spelling of a column's type, with NOT NULL when it isn't nullable. Raises for a type
+    that has none."""
     type_class = classify_type(column_type)
     if type_class is TypeClass.CONSTRUCTED:
         raise UnsupportedColumnTypeError(
@@ -111,7 +112,12 @@ def castable_type(column: str, column_type: ColumnTypeDefinition) -> str:
             f"Column '{column}' has type {column_type.type}, which has no Flink DDL spelling. "
             f"Cast it to a supported type in the model's query."
         )
-    return strip_not_null(render_type(column_type))
+    return render_type(column_type)
+
+
+def castable_type(column: str, column_type: ColumnTypeDefinition) -> str:
+    """The type an `expect` column is cast to. Raises for a type that can't be."""
+    return strip_not_null(get_ddl_type(column, column_type))
 
 
 def reject_supplied_constructed_columns(
