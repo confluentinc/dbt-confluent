@@ -144,15 +144,15 @@ WITH (
        'skip'    — relation exists, schema matches, statement is healthy.
 
      `recoverable` opts a materialization into the 'restart' branch. Only
-     `streaming_table` is recoverable today; other materializations either
-     don't have a long-running statement to restart (`table`, `view`) or
-     can't be safely restarted without dropping the table (`streaming_source`).
+     `streaming_table` is recoverable today; `streaming_source` can't be
+     safely restarted without dropping the table. (`table` and `view` don't
+     call decide_action.)
      `recoverable` also opts into the SQL logic check: the statement is looked up
      once, here, and `_enforce_schema_drift` compares a healthy statement's SQL
      with current_sql, the SQL the caller would submit for it on this run.
 
-     has_select_query: true if the model SQL is a SELECT (table,
-     streaming_table), false if it's column definitions (streaming_source). #}
+     has_select_query: true if the model SQL is a SELECT (streaming_table),
+     false if it's column definitions (streaming_source). #}
   {% set inspected = none %}
   {% if recoverable and existing_relation and not should_full_refresh() %}
     {% set inspected = adapter.inspect_statement(get_statement_name()) %}
@@ -276,8 +276,8 @@ WITH (
      or DISTRIBUTED BY).
 
      Columns:
-       - SELECT models (table, streaming_table): two `sql.dry-run`s, of the
-         model's SELECT and of `SELECT * FROM` the existing table, by
+       - SELECT models (streaming_table): two `sql.dry-run`s, of the model's
+         SELECT and of `SELECT * FROM` the existing table, by
          adapter.get_columns_from_dry_run; check_schema_drift compares the
          two as Flink types. Creates nothing.
        - Fallback: a short-lived temp table read back from
@@ -295,9 +295,8 @@ WITH (
      rows). Round-trips to Confluent are expensive, so each query batches its reads into one
      UNION ALL against INFORMATION_SCHEMA.
 
-     has_select_query: true if the model SQL is a SELECT (table,
-                       streaming_table); false if it's column definitions
-                       (streaming_source).
+     has_select_query: true if the model SQL is a SELECT (streaming_table);
+                       false if it's column definitions (streaming_source).
      enforce: 'all' (default) checks columns + options + distribution.
               'columns' only raises on column drift — used by the streaming
               restart path under on_schema_drift='ignore' to keep restart
@@ -317,16 +316,13 @@ WITH (
     load_result('get_drift_metadata').table
   ) %}
   {% if has_select_query %}
-    {# Dry-run in the mode that evaluates the SELECT when the model is
-       built: `table` creates its CTAS in snapshot_ddl (table.sql), so its
-       SELECT runs as a snapshot; streaming_table's INSERT runs in
-       streaming_query (streaming_table.sql). This also keeps a DDL-mode
-       profile (snapshot_ddl, streaming_ddl) away from the dry-run. Any other
-       materialization keeps the temp-table CTAS's old resolution: the
-       model's execution_mode config, else the profile's. The model's
-       statement_properties aren't passed, just as they never were to the
-       temp-table CTAS. #}
-    {% set dry_run_modes = {'table': 'snapshot', 'streaming_table': 'streaming_query'} %}
+    {# Dry-run in the mode that evaluates the SELECT when the model is built: streaming_table's
+       INSERT runs in streaming_query (streaming_table.sql). This also keeps a DDL-mode profile
+       (snapshot_ddl, streaming_ddl) away from the dry-run. Any other materialization keeps the
+       temp-table CTAS's old resolution: the model's execution_mode config, else the profile's.
+       The model's statement_properties aren't passed, just as they never were to the temp-table
+       CTAS. #}
+    {% set dry_run_modes = {'streaming_table': 'streaming_query'} %}
     {% set dry_run_mode = dry_run_modes.get(
       config.get('materialized'), config.get('execution_mode', none)
     ) %}
@@ -362,10 +358,9 @@ WITH (
     {% endif %}
   {% endif %}
 
-  {# A streaming_table, or a table with an enforced contract, is built from the yml columns, so it
-     stores their types rather than the SELECT's (see fitted_type). #}
-  {% set built_from_yml = config.get('materialized') == 'streaming_table'
-                          or config.get('contract').enforced %}
+  {# A streaming_table is built from the yml columns, so it stores their types rather than the
+     SELECT's (see fitted_type). #}
+  {% set built_from_yml = config.get('materialized') == 'streaming_table' %}
 
   {# `connector` (streaming_source) is rendered into the DDL's WITH clause
      but configured outside `with` — pass it along so a connector change is

@@ -104,12 +104,8 @@ def _temp_relation():
     return relation(TEMP_NAME)
 
 
-@pytest.mark.parametrize(
-    "materialized,mode",
-    [("table", "snapshot"), ("streaming_table", "streaming_query")],
-)
-def test_dry_run_path_creates_nothing(materialized, mode):
-    harness = _Harness({"materialized": materialized}, dry_run_result=DRY_RUN)
+def test_dry_run_path_creates_nothing():
+    harness = _Harness({"materialized": "streaming_table"}, dry_run_result=DRY_RUN)
 
     harness.run()
 
@@ -127,7 +123,11 @@ def test_dry_run_path_creates_nothing(materialized, mode):
     )
     partitioned = harness.adapter.partition_drift_metadata.return_value
     harness.adapter.get_columns_from_dry_run.assert_called_once_with(
-        harness.existing, partitioned, MODEL_SQL, execution_mode=mode, compute_pool_id=None
+        harness.existing,
+        partitioned,
+        MODEL_SQL,
+        execution_mode="streaming_query",
+        compute_pool_id=None,
     )
     args, kwargs = harness.drift_call
     assert args[0] == harness.existing
@@ -136,7 +136,7 @@ def test_dry_run_path_creates_nothing(materialized, mode):
     assert kwargs == {
         "dry_run_columns": DRY_RUN,
         "drift_columns": None,
-        "built_from_yml": materialized == "streaming_table",
+        "built_from_yml": True,
     }
     harness.adapter.defer_drop.assert_not_called()
 
@@ -144,7 +144,7 @@ def test_dry_run_path_creates_nothing(materialized, mode):
 def test_metadata_runs_before_the_dry_runs():
     """The resolver checks the metadata for a materialized or missing table before it
     dry-runs, so the metadata query must already have run when it's called."""
-    harness = _Harness({"materialized": "table"}, dry_run_result=DRY_RUN)
+    harness = _Harness({"materialized": "streaming_table"}, dry_run_result=DRY_RUN)
     names_at_call = []
     harness.adapter.get_columns_from_dry_run.side_effect = lambda *args, **kwargs: (
         names_at_call.append(list(harness.names)) or DRY_RUN
@@ -156,20 +156,16 @@ def test_metadata_runs_before_the_dry_runs():
 
 
 @pytest.mark.parametrize("model_mode", ["snapshot_ddl", "streaming_ddl", "streaming_query"])
-@pytest.mark.parametrize(
-    "materialized,mode",
-    [("table", "snapshot"), ("streaming_table", "streaming_query")],
-)
-def test_materialization_mode_wins_over_configured_mode(materialized, mode, model_mode):
+def test_materialization_mode_wins_over_configured_mode(model_mode):
     """The mapping pins the mode, so a DDL-mode model config can't reach the dry-run. The
     explicit mode also means the dry-run never falls back to a DDL-mode profile."""
     harness = _Harness(
-        {"materialized": materialized, "execution_mode": model_mode},
+        {"materialized": "streaming_table", "execution_mode": model_mode},
         dry_run_result=DRY_RUN,
     )
     harness.run()
     _, kwargs = harness.adapter.get_columns_from_dry_run.call_args
-    assert kwargs["execution_mode"] == mode
+    assert kwargs["execution_mode"] == "streaming_query"
 
 
 @pytest.mark.parametrize("model_mode", [None, "snapshot"])
@@ -187,7 +183,7 @@ def test_other_materializations_keep_configured_mode(model_mode):
 
 def test_compute_pool_passed_to_dry_run():
     harness = _Harness(
-        {"materialized": "table", "compute_pool_id": "lfcp-1"}, dry_run_result=DRY_RUN
+        {"materialized": "streaming_table", "compute_pool_id": "lfcp-1"}, dry_run_result=DRY_RUN
     )
     harness.run()
     _, kwargs = harness.adapter.get_columns_from_dry_run.call_args
@@ -198,7 +194,7 @@ def test_dry_run_path_reclaims_leaked_temp_table():
     """The fallback's DROP IF EXISTS doesn't run on the dry-run path, so a temp table
     leaked by an earlier hard-killed run is found in the relation cache and deferred."""
     leaked = _temp_relation()
-    harness = _Harness({"materialized": "table"}, dry_run_result=DRY_RUN, leaked=leaked)
+    harness = _Harness({"materialized": "streaming_table"}, dry_run_result=DRY_RUN, leaked=leaked)
 
     harness.run()
 
@@ -211,7 +207,7 @@ def test_fallback_path_reads_columns_after_the_temp_table():
     """The resolver returned None: the temp table is dropped, deferred, created from the
     wrapped SELECT and read back by the columns query. The metadata isn't read again.
     check_schema_drift gets the metadata and the columns."""
-    harness = _Harness({"materialized": "table"}, dry_run_result=None)
+    harness = _Harness({"materialized": "streaming_table"}, dry_run_result=None)
 
     harness.run()
 
@@ -244,7 +240,7 @@ def test_fallback_path_reads_columns_after_the_temp_table():
     assert kwargs == {
         "dry_run_columns": None,
         "drift_columns": harness.table("get_drift_columns"),
-        "built_from_yml": False,
+        "built_from_yml": True,
     }
 
 
@@ -289,7 +285,11 @@ def test_enforce_passes_through_on_dry_run_path():
 
 @pytest.mark.parametrize(
     "materialized,has_select_query,dry_run_result",
-    [("table", True, DRY_RUN), ("table", True, None), ("streaming_source", False, None)],
+    [
+        ("streaming_table", True, DRY_RUN),
+        ("streaming_table", True, None),
+        ("streaming_source", False, None),
+    ],
     ids=["dry-run", "fallback", "streaming_source"],
 )
 def test_distributed_by_reads_distribution_columns(materialized, has_select_query, dry_run_result):
@@ -325,30 +325,11 @@ def test_enforce_columns_skips_distribution_columns():
     assert COLUMNS_FROM not in harness.sql("get_drift_metadata")
 
 
-@pytest.mark.parametrize(
-    "materialized,contract,expected_built_from_yml",
-    [
-        ("streaming_table", None, True),
-        ("table", {"enforced": True}, True),
-        ("table", {"enforced": False}, False),
-    ],
-    ids=[
-        "U6-streaming_table",
-        "U6-table-enforced-contract",
-        "U6-table-unenforced-contract",
-    ],
-)
-def test_built_from_yml_passed_to_check_schema_drift(
-    materialized, contract, expected_built_from_yml
-):
-    """U6: check_for_schema_drift passes built_from_yml: True for streaming_table, True for table
-    with an enforced contract, False for table without."""
-    config = {"materialized": materialized}
-    if contract is not None:
-        config["contract"] = contract
-    harness = _Harness(config, dry_run_result=DRY_RUN)
+def test_built_from_yml_passed_to_check_schema_drift():
+    """U6: check_for_schema_drift passes built_from_yml: True for streaming_table."""
+    harness = _Harness({"materialized": "streaming_table"}, dry_run_result=DRY_RUN)
 
     harness.run()
 
     args, kwargs = harness.drift_call
-    assert kwargs["built_from_yml"] == expected_built_from_yml
+    assert kwargs["built_from_yml"] is True
