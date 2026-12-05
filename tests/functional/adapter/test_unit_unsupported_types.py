@@ -220,6 +220,33 @@ class TestMultisetNamedInExpect(_ConstructedColumnNamedInExpect):
         }
 
 
+# The fragments the no-DDL-spelling error must carry, and the words it must not.
+SAYS_NO_DDL_SPELLING = "no Flink DDL spelling"
+SUGGESTS_CASTING = "Cast it to a supported type"
+NOT_IN_NO_DDL_SPELLING_ERROR = ("expect", "contract", "yaml", "parse")
+
+
+class TestVariantNamedInExpect(_ConstructedColumnNamedInExpect):
+    """VARIANT stands in for the types with no Flink DDL spelling: no query can produce `RAW` or
+    `TIMESTAMP_WITH_TIME_ZONE` (the dry run rejects them or reports other types), so the unit
+    tests in test_column_types.py cover those, and this is the only live proof of the path."""
+
+    COLUMN_SELECT = "parse_json('1')"
+    TYPE_ROOT = "VARIANT"
+    EXPECT_ROW = "{id: 1, constructed: 1}"
+
+    def test_fails_with_the_unsupported_type_error(self, project: TestProjInfo) -> None:
+        (result,) = run_dbt(["test", "--select", "test_type:unit"], expect_pass=False)
+
+        message = result.message
+        assert f"'{self.COLUMN_NAME}'" in message
+        assert self.TYPE_ROOT in message
+        assert SAYS_NO_DDL_SPELLING in message
+        assert SUGGESTS_CASTING in message
+        for word in NOT_IN_NO_DDL_SPELLING_ERROR:
+            assert word not in message.lower(), message
+
+
 class TestEnforcedContractDeclaringConstructedTypes(_TestedModelColumnsTest):
     """The contract is never consulted, so declared spellings (`ARRAY<INT>`, `INT ARRAY`) are
     never parsed and the error is the same as without a contract."""
