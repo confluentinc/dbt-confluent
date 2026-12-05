@@ -10,7 +10,13 @@ API under test (new module `dbt/adapters/confluent/column_types.py`):
                                        `not t.nullable`. Raises ValueError for any type that
                                        isn't RENDERABLE.
     strip_not_null(rendered)        -> str, the rendered name without a trailing " NOT NULL"
-    castable_type(column, t)        -> str, strip_not_null(render_type(t)); the type an `expect`
+    get_ddl_type(column, t)         -> str, the scalar-only DDL spelling of a column type: `render_type`
+                                       for a RENDERABLE type (NOT NULL kept, so it is DDL-ready).
+                                       Raises UnsupportedColumnTypeError for CONSTRUCTED (ARRAY,
+                                       MULTISET, MAP, ROW, INTERVAL_*) and NoDdlSpellingError for
+                                       NO_DDL_SPELLING (RAW, TIMESTAMP_WITH_TIME_ZONE, VARIANT),
+                                       both naming `column`.
+    castable_type(column, t)        -> str, strip_not_null(get_ddl_type(column, t)); the type an `expect`
                                        column is cast to. Raises UnsupportedColumnTypeError for
                                        CONSTRUCTED and NoDdlSpellingError for NO_DDL_SPELLING.
     UnsupportedColumnTypeError,
@@ -66,6 +72,7 @@ from dbt.adapters.confluent.column_types import (
     UnsupportedColumnTypeError,
     castable_type,
     classify_type,
+    get_ddl_type,
     render_type,
     strip_not_null,
 )
@@ -291,3 +298,78 @@ def test_constructed_type_error_is_unchanged_by_not_null(case: Case) -> None:
 def test_scalars_are_accepted_and_never_raise_the_unsupported_error(case: Case) -> None:
     for nullable in (True, False):
         assert castable_type(COLUMN, case.column_type(nullable)) == case.rendered
+
+
+# get_ddl_type: the scalar-only DDL type, with NOT NULL kept.
+
+
+@pytest.mark.parametrize("case", RENDERABLE)
+def test_ddl_type_of_a_nullable_scalar_has_no_not_null(case: Case) -> None:
+    assert get_ddl_type(COLUMN, case.column_type(nullable=True)) == case.rendered
+
+
+@pytest.mark.parametrize("case", RENDERABLE)
+def test_ddl_type_of_a_non_nullable_scalar_spells_not_null(case: Case) -> None:
+    assert get_ddl_type(COLUMN, case.column_type(nullable=False)) == f"{case.rendered} NOT NULL"
+
+
+@pytest.mark.parametrize(
+    ("case", "length_or_precision"),
+    [
+        (Case("CHAR", {"length": 7}), "CHAR(7)"),
+        (Case("VARBINARY", {"length": 12}), "VARBINARY(12)"),
+        (Case("DECIMAL", {"precision": 20, "scale": 5}), "DECIMAL(20, 5)"),
+        (Case("TIME_WITHOUT_TIME_ZONE", {"precision": 2}), "TIME(2)"),
+        (Case("TIMESTAMP_WITHOUT_TIME_ZONE", {"precision": 5}), "TIMESTAMP(5)"),
+        (Case("TIMESTAMP_WITH_LOCAL_TIME_ZONE", {"precision": 4}), "TIMESTAMP_LTZ(4)"),
+    ],
+)
+def test_ddl_type_keeps_length_precision_and_scale(case: Case, length_or_precision: str) -> None:
+    assert get_ddl_type(COLUMN, case.column_type()) == length_or_precision
+    assert get_ddl_type(COLUMN, case.column_type(nullable=False)) == (
+        f"{length_or_precision} NOT NULL"
+    )
+
+
+@pytest.mark.parametrize("case", RENDERABLE)
+@pytest.mark.parametrize("nullable", [True, False])
+def test_castable_type_is_the_ddl_type_without_not_null(case: Case, nullable: bool) -> None:
+    column_type = case.column_type(nullable)
+
+    assert castable_type(COLUMN, column_type) == strip_not_null(get_ddl_type(COLUMN, column_type))
+
+
+@pytest.mark.parametrize("case", CONSTRUCTED)
+@pytest.mark.parametrize("nullable", [True, False])
+def test_ddl_type_rejects_every_constructed_root_naming_the_column(
+    case: Case, nullable: bool
+) -> None:
+    with pytest.raises(UnsupportedColumnTypeError) as error:
+        get_ddl_type(COLUMN, case.column_type(nullable))
+
+    assert COLUMN in str(error.value)
+    assert case.root in str(error.value)
+
+
+@pytest.mark.parametrize("case", NO_DDL_SPELLING)
+@pytest.mark.parametrize("nullable", [True, False])
+def test_ddl_type_rejects_every_type_without_a_ddl_spelling_naming_the_column(
+    case: Case, nullable: bool
+) -> None:
+    with pytest.raises(NoDdlSpellingError) as error:
+        get_ddl_type(COLUMN, case.column_type(nullable))
+
+    assert COLUMN in str(error.value)
+    assert case.root in str(error.value)
+    assert SAYS_NO_DDL_SPELLING in str(error.value)
+
+
+@pytest.mark.parametrize("case", [*CONSTRUCTED, *NO_DDL_SPELLING])
+def test_ddl_type_rejection_is_not_the_bare_value_error_of_render_type(case: Case) -> None:
+    with pytest.raises(CompilationError):
+        get_ddl_type(COLUMN, case.column_type())
+
+
+def test_ddl_type_of_an_unknown_type_root_is_a_value_error() -> None:
+    with pytest.raises(ValueError, match="FUTURE_TYPE"):
+        get_ddl_type(COLUMN, Case("FUTURE_TYPE").column_type())
