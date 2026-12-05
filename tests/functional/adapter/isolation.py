@@ -51,6 +51,9 @@ def record_failure(item: pytest.Item, report: pytest.TestReport) -> None:
 # margin), so the sweepers below leave them for a later sweep.
 SWEEP_MIN_AGE_SECONDS = 2 * 60 * 60
 
+# Prefix dbt gives the temp table of a unit test's `given` fixture.
+FIXTURE_TEMP_TABLE_PREFIX = "__dbt__cte__"
+
 # Env var carrying the per-class relation prefix; see GENERATE_ALIAS_NAME_MACRO.
 ISOLATION_SLUG_ENV_VAR = "TEST_WORKER_ISOLATION_SLUG"
 
@@ -234,11 +237,12 @@ def sweep_test_resources(
             and now - int(match.group("session"), 16) >= min_age
         )
 
-    # A schema-drift check's temp table is the namespaced model name behind this prefix.
+    # A schema-drift check's temp table is the namespaced model name behind this prefix, and a
+    # unit test's fixture temp table the namespaced name of its input behind `__dbt__cte__`.
     schema_check_prefix = project.adapter.generate_schema_check_temp_name("")
 
     def relation_selected(name: str) -> bool:
-        name = name.removeprefix(schema_check_prefix)
+        name = name.removeprefix(schema_check_prefix).removeprefix(FIXTURE_TEMP_TABLE_PREFIX)
         return name.startswith(class_relation_prefix) or is_stale(STALE_RELATION_RE, name)
 
     views = [
