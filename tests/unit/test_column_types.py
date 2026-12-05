@@ -72,6 +72,12 @@ from dbt.adapters.confluent.column_types import (
 
 COLUMN = "order_ts"
 
+# The exact fragments the unsupported-type error must contain (and the one it must not).
+SAYS_NOTHING_CAN_BE_CAST = "no YAML value can be cast"
+ADVISES_OMITTING = "omit"
+MENTIONS_EXPECT = "expect"
+SUGGESTS_CONTRACT = "contract"
+
 
 @dataclass(frozen=True)
 class Case:
@@ -208,10 +214,10 @@ def test_constructed_type_error_names_column_and_type_and_says_to_omit_it(case: 
     message = str(error.value)
     assert COLUMN in message
     assert case.root in message
-    assert "no YAML value can be cast" in message
-    assert "omit" in message
-    assert "expect" in message
-    assert "contract" not in message.lower()
+    assert SAYS_NOTHING_CAN_BE_CAST in message
+    assert ADVISES_OMITTING in message
+    assert MENTIONS_EXPECT in message
+    assert SUGGESTS_CONTRACT not in message.lower()
 
 
 def test_constructed_type_error_is_a_compilation_error() -> None:
@@ -252,3 +258,19 @@ def test_constructed_error_is_the_same_whether_or_not_the_type_is_nullable() -> 
         castable_type(COLUMN, array.column_type())
     with pytest.raises(UnsupportedColumnTypeError):
         castable_type(COLUMN, array.column_type(nullable=False))
+
+
+@pytest.mark.parametrize("case", CONSTRUCTED)
+def test_constructed_type_error_is_unchanged_by_not_null(case: Case) -> None:
+    with pytest.raises(UnsupportedColumnTypeError) as nullable:
+        castable_type(COLUMN, case.column_type())
+    with pytest.raises(UnsupportedColumnTypeError) as not_null:
+        castable_type(COLUMN, case.column_type(nullable=False))
+
+    assert str(nullable.value) == str(not_null.value)
+
+
+@pytest.mark.parametrize("case", RENDERABLE)
+def test_scalars_are_accepted_and_never_raise_the_unsupported_error(case: Case) -> None:
+    for nullable in (True, False):
+        assert castable_type(COLUMN, case.column_type(nullable)) == case.rendered
