@@ -32,6 +32,7 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
+from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
@@ -845,46 +846,21 @@ class ConfluentAdapter(SQLAdapter):
         return relation
 
     @available
-    def parse_unit_test_ctes(self, extra_ctes, compiled_sql):
+    def parse_unit_test_ctes(
+        self, extra_ctes: Iterable[Mapping[str, Any]], compiled_sql: str
+    ) -> ParsedUnitTestCtes:
         """Parse the CTE information injected by dbt-core for unit tests.
 
         dbt-core compiles unit test fixtures as CTEs with the format:
             " __dbt__cte__<name> as (\n<fixture_sql>\n)"
-        and prepends them to the compiled SQL as:
-            "with <cte1>, <cte2> <main_sql>"
+        and injects them at the start of the compiled SQL's WITH clause (ahead
+        of any CTEs the model defines itself).
 
-        This method extracts each CTE's name, fixture body, and original
-        model identifier, and strips the CTE prefix from the compiled SQL
-        to recover the main query.
-
-        Returns a dict with:
-            - ctes: list of {cte_name, body, original_identifier} dicts
-            - main_sql: the compiled SQL with the CTE prefix removed
+        Returns a ParsedUnitTestCtes with each fixture CTE's name, body, and
+        original model identifier, and the compiled SQL with only those fixture
+        CTEs removed to recover the main query (the model's own CTEs are kept).
         """
-        ctes = []
-        for cte in extra_ctes:
-            cte_sql = cte["sql"].strip()
-            # Format is: __dbt__cte__<name> as (\n<body>\n)
-            as_idx = cte_sql.index(" as (")
-            cte_name = cte_sql[:as_idx].strip()
-            body = cte_sql[as_idx + 5 : -1]  # skip " as (" and trailing ")"
-            original_identifier = cte_name.replace("__dbt__cte__", "")
-            ctes.append(
-                {
-                    "cte_name": cte_name,
-                    "body": body,
-                    "original_identifier": original_identifier,
-                }
-            )
-
-        # Strip the CTE prefix to get the main query
-        main_sql = compiled_sql
-        if ctes:
-            cte_sqls = [cte["sql"] for cte in extra_ctes]
-            cte_prefix = "with" + ", ".join(cte_sqls) + " "
-            main_sql = compiled_sql[len(cte_prefix) :]
-
-        return {"ctes": ctes, "main_sql": main_sql}
+        return parse_unit_test_ctes(extra_ctes, compiled_sql)
 
     @available
     def generate_schema_check_temp_name(self, identifier: str) -> str:

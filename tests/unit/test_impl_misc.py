@@ -192,37 +192,29 @@ class TestGenerateSchemaCheckTempName:
 
 
 class TestParseUnitTestCtes:
-    def _adapter(self):
+    def _adapter(self) -> ConfluentAdapter:
         return _adapter()
 
-    def test_single_cte_parsed(self):
+    def test_single_cte_parsed(self) -> None:
         adapter = self._adapter()
         extra_ctes = [{"sql": "__dbt__cte__my_fixture as (\nSELECT 1 AS id\n)"}]
         compiled_sql = "with __dbt__cte__my_fixture as (\nSELECT 1 AS id\n) SELECT * FROM my_model"
         result = adapter.parse_unit_test_ctes(extra_ctes, compiled_sql)
 
-        assert len(result["ctes"]) == 1
-        cte = result["ctes"][0]
-        assert cte["cte_name"] == "__dbt__cte__my_fixture"
-        assert cte["original_identifier"] == "my_fixture"
-        assert "SELECT 1 AS id" in cte["body"]
+        assert len(result.ctes) == 1
+        cte = result.ctes[0]
+        assert cte.cte_name == "__dbt__cte__my_fixture"
+        assert cte.original_identifier == "my_fixture"
+        assert "SELECT 1 AS id" in cte.body
 
-    def test_main_sql_stripped_of_cte_prefix(self):
-        adapter = self._adapter()
-        cte_sql = "__dbt__cte__fix as (\nSELECT 1\n)"
-        extra_ctes = [{"sql": cte_sql}]
-        compiled_sql = f"with{cte_sql} SELECT * FROM t"
-        result = adapter.parse_unit_test_ctes(extra_ctes, compiled_sql)
-        assert result["main_sql"] == "SELECT * FROM t"
-
-    def test_no_ctes_returns_compiled_sql_unchanged(self):
+    def test_no_ctes_returns_compiled_sql_unchanged(self) -> None:
         adapter = self._adapter()
         sql = "SELECT * FROM t"
         result = adapter.parse_unit_test_ctes([], sql)
-        assert result["ctes"] == []
-        assert result["main_sql"] == sql
+        assert result.ctes == []
+        assert result.main_sql == sql
 
-    def test_malformed_cte_raises(self):
+    def test_malformed_cte_raises(self) -> None:
         adapter = self._adapter()
         extra_ctes = [{"sql": "no_as_keyword_here"}]
         with pytest.raises(ValueError, match="substring not found"):
