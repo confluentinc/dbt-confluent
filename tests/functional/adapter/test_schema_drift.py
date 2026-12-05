@@ -1,6 +1,7 @@
 """Tests for schema drift detection.
 
-When a table already exists and --full-refresh is not set, the adapter should:
+When a streaming_table or streaming_source model's table already exists and --full-refresh is not
+set, the adapter should:
 - Skip re-creation if the table matches the model definition
 - Raise an error if there's column drift (name changes, additions, removals)
 - Raise an error if there's WITH options drift
@@ -8,17 +9,16 @@ When a table already exists and --full-refresh is not set, the adapter should:
   bucket count changed)
 - Allow skipping drift detection with on_schema_drift='ignore'
 
-Scope note: the drift *detection logic* (columns added/removed/renamed/type,
-WITH options, distribution columns/buckets, partitioning, collect-and-raise)
-is exhaustively unit-tested in tests/unit/test_check_schema_drift.py, which
-runs in milliseconds against hand-built query results. The functional tests
-here exist only to prove the end-to-end wiring against a live Confluent
-backend: that each materialization fires the drift check, that the drift
-queries read real INFORMATION_SCHEMA output, and that the skip / error /
-full-refresh / ignore behaviors hold. We therefore keep ONE representative
-drift case per materialization rather than re-verifying every drift kind
-through a (slow) live run — the kind-by-kind discrimination is the unit
-tests' job.
+A `table` model has no drift check: every run drops and recreates its table (see test_table.py).
+
+Scope note: the drift *detection logic* (columns added/removed/renamed/type, WITH options,
+distribution columns/buckets, partitioning, collect-and-raise) is exhaustively unit-tested in
+tests/unit/test_check_schema_drift.py, which runs in milliseconds against hand-built query results.
+The functional tests here exist only to prove the end-to-end wiring against a live Confluent
+backend: that each drift-checked materialization fires the drift check, that the drift queries read
+real INFORMATION_SCHEMA output, and that the skip / error / ignore behaviors hold. We therefore keep
+ONE representative drift case per materialization rather than re-verifying every drift kind through
+a (slow) live run — the kind-by-kind discrimination is the unit tests' job.
 """
 
 import re
@@ -186,7 +186,7 @@ def test_drift_queries_picks_the_models_drift_queries():
     ]
 
 
-# -- Shared faker source feeding the table / streaming_table models --
+# -- Shared faker source feeding the streaming_table models --
 #
 # Intentionally UNBOUNDED (no `number-of-rows`). The streaming_table that reads
 # from this source is recoverable: on a re-run, decide_action classifies its
@@ -210,18 +210,6 @@ SOURCE_FOR_DRIFT = """
 `order_time` TIMESTAMP(3),
 WATERMARK FOR order_time AS order_time - INTERVAL '5' SECOND,
 PRIMARY KEY(`order_id`) NOT ENFORCED
-"""
-
-# -- Table (CTAS) models --
-
-TABLE_MODEL = """
-{{ config(materialized='table') }}
-select order_id, price, order_time from {{ ref('source_for_drift') }}
-"""
-
-TABLE_MODEL_EXTRA_COLUMN = """
-{{ config(materialized='table') }}
-select order_id, price, order_time, order_id as duplicate_col from {{ ref('source_for_drift') }}
 """
 
 # -- Streaming table models --
@@ -289,14 +277,14 @@ STREAMING_SOURCE_MODEL_EXTRA_COLUMN = """
 
 
 # ---------------------------------------------------------------------------
-# Drift detection wiring — one shared setup across all three materializations
+# Drift detection wiring — one shared setup across both materializations
 # ---------------------------------------------------------------------------
 
 
 class TestSchemaDriftDetection(ConfluentFixtures):
-    """End-to-end drift wiring for table, streaming_table and streaming_source.
+    """End-to-end drift wiring for streaming_table and streaming_source.
 
-    All three materializations are created once in a single class-scoped
+    Both materializations are created once in a single class-scoped
     full-refresh, then each drift-error test mutates one model file and runs
     again. A drift error does not recreate the table, so the backend stays at
     its baseline and the tests are independent of one another (each also resets
@@ -309,10 +297,10 @@ class TestSchemaDriftDetection(ConfluentFixtures):
     """
 
     # Every model in this project runs a drift check on a non-full-refresh run.
-    # Only the streaming_source models create a temp table (the SELECT models
-    # dry-run instead); any temp table must be gone afterward (dropped by
+    # Only the streaming_source models create a temp table (the SELECT model
+    # dry-runs instead); any temp table must be gone afterward (dropped by
     # post_model_hook).
-    DRIFT_CHECKED_MODELS = ("source_for_drift", "my_table", "my_streaming_table", "my_source")
+    DRIFT_CHECKED_MODELS = ("source_for_drift", "my_streaming_table", "my_source")
 
     def _drift_temp_tables(self, project):
         return [
@@ -331,7 +319,6 @@ class TestSchemaDriftDetection(ConfluentFixtures):
     def models(self):
         return {
             "source_for_drift.sql": SOURCE_FOR_DRIFT,
-            "my_table.sql": TABLE_MODEL,
             "my_streaming_table.sql": STREAMING_TABLE_MODEL,
             "my_source.sql": STREAMING_SOURCE_MODEL,
             "models.yml": STREAMING_TABLE_MODELS_YML,
@@ -344,25 +331,24 @@ class TestSchemaDriftDetection(ConfluentFixtures):
     def test_second_run_skips(self, project, monkeypatch):
         """A second run with no changes must skip every model, not drift.
 
-        This is the shared no-drift path for all three materializations. It
-        also pins that the SELECT models resolve their expected columns by
-        dry-run and create no temp table.
+        This is the shared no-drift path for both materializations. It also
+        pins that the SELECT model resolves its expected columns by dry-run
+        and creates no temp table.
         """
         submitted = capture_submitted_statement_properties(monkeypatch)
         results = run_dbt(["run"])
-        assert len(results) == 4
+        assert len(results) == 3
         for r in results:
             assert r.message == "SKIP", f"{r.node.name} was not skipped (message: {r.message})"
-        assert dry_run_models(submitted) == {"my_table", "my_streaming_table"}
+        assert dry_run_models(submitted) == {"my_streaming_table"}
         assert drift_temp_tables_created(
             submitted, project.adapter, *self.DRIFT_CHECKED_MODELS
         ) == {"source_for_drift", "my_source"}
-        # The SELECT models read only the metadata; the streaming_source models read it, then
+        # The SELECT model reads only the metadata; the streaming_source models read it, then
         # read full COLUMNS after creating their temp table.
-        for model in ("my_table", "my_streaming_table"):
-            assert [views_read(sql) for sql in drift_queries(submitted, model)] == [
-                ["TABLES", "TABLE_OPTIONS"]
-            ], model
+        assert [views_read(sql) for sql in drift_queries(submitted, "my_streaming_table")] == [
+            ["TABLES", "TABLE_OPTIONS"]
+        ]
         for model in ("source_for_drift", "my_source"):
             assert [views_read(sql) for sql in drift_queries(submitted, model)] == [
                 ["TABLES", "TABLE_OPTIONS"],
@@ -371,7 +357,6 @@ class TestSchemaDriftDetection(ConfluentFixtures):
         # INFORMATION_SCHEMA round-trips per model: the drift queries, plus, for a temp table,
         # drop_relation's IS_MATERIALIZED lookup when post_model_hook drops it.
         expected_reads = {
-            "my_table": 1,
             "my_streaming_table": 1,
             "source_for_drift": 3,
             "my_source": 3,
@@ -397,11 +382,10 @@ class TestSchemaDriftDetection(ConfluentFixtures):
 
         A `dbt run` drift-checks *every* model in the project (each pays two dry-runs or a
         temp-table create, plus its INFORMATION_SCHEMA queries), so the per-run cost is paid
-        whether one model drifts or all three. We therefore mutate all three and assert each
-        raises, rather than spending three separate runs for no extra coverage — the per-kind
-        detection logic is unit-tested.
+        whether one model drifts or both. We therefore mutate both and assert each raises,
+        rather than spending two separate runs for no extra coverage — the per-kind detection
+        logic is unit-tested.
         """
-        set_model_file(project, relation(project, "my_table"), TABLE_MODEL_EXTRA_COLUMN)
         set_model_file(
             project, relation(project, "my_streaming_table"), STREAMING_TABLE_MODEL_EXTRA_COLUMN
         )
@@ -410,7 +394,6 @@ class TestSchemaDriftDetection(ConfluentFixtures):
         )
         try:
             result = run_dbt(["run"], expect_pass=False)
-            assert_drift_error(result, "my_table")
             assert_drift_error(result, "my_streaming_table")
             assert_drift_error(result, "my_source")
             # The drift error raised mid-materialization, after the temp table
@@ -418,105 +401,13 @@ class TestSchemaDriftDetection(ConfluentFixtures):
             # for. Prove the cleanup-on-failure wiring.
             assert_tables_absent(project, *self._drift_temp_tables(project))
         finally:
-            set_model_file(project, relation(project, "my_table"), TABLE_MODEL)
             set_model_file(project, relation(project, "my_streaming_table"), STREAMING_TABLE_MODEL)
             set_model_file(project, relation(project, "my_source"), STREAMING_SOURCE_MODEL)
-
-
-class TestTableFullRefreshFixesDrift(ConfluentFixtures):
-    """After detecting drift, --full-refresh should succeed.
-
-    Separated because --full-refresh recreates the table with a different
-    schema, which would invalidate the shared-setup drift tests above.
-    """
-
-    @pytest.fixture(scope="class")
-    def project_config_update(self, unique_schema):
-        return {
-            "models": {"+schema": unique_schema},
-            "seeds": {"+schema": unique_schema},
-        }
-
-    @pytest.fixture(scope="class")
-    def models(self):
-        return {
-            "source_for_drift.sql": SOURCE_FOR_DRIFT,
-            "my_table.sql": TABLE_MODEL,
-        }
-
-    @pytest.fixture(scope="class", autouse=True)
-    def setup(self, project):
-        run_dbt(["run", "--full-refresh"])
-
-    def test_full_refresh_fixes_drift(self, project):
-        """After detecting drift, --full-refresh should succeed."""
-        set_model_file(project, relation(project, "my_table"), TABLE_MODEL_EXTRA_COLUMN)
-        result = run_dbt(["run", "--full-refresh"])
-        assert len(result) == 2
-        for r in result:
-            assert r.status.name == "Success", f"{r.node.name} failed: {r.status}"
 
 
 # ---------------------------------------------------------------------------
 # on_schema_drift='ignore' tests
 # ---------------------------------------------------------------------------
-
-TABLE_MODEL_IGNORE_DRIFT = """
-{{ config(
-    materialized='table',
-    on_schema_drift='ignore'
-) }}
-select order_id, price, order_time from {{ ref('source_for_drift') }}
-"""
-
-TABLE_MODEL_IGNORE_DRIFT_CHANGED = """
-{{ config(
-    materialized='table',
-    on_schema_drift='ignore'
-) }}
-select order_id, price from {{ ref('source_for_drift') }}
-"""
-
-
-class TestIgnoreSchemaDrift(ConfluentFixtures):
-    """When on_schema_drift='ignore', drift should not be detected or cause errors.
-
-    Tested on the cheap CTAS table only: on_schema_drift='ignore' short-circuits
-    decide_action *before* any drift check runs (helpers.sql), so the
-    behavior is identical for every materialization and the drift kind (columns
-    vs options) is irrelevant — the check never fires. No need to pay for a
-    live streaming_table to re-prove the same branch.
-    """
-
-    @pytest.fixture(scope="class")
-    def project_config_update(self, unique_schema):
-        return {
-            "models": {"+schema": unique_schema},
-        }
-
-    @pytest.fixture(scope="class")
-    def models(self):
-        return {
-            "source_for_drift.sql": SOURCE_FOR_DRIFT,
-            "my_table.sql": TABLE_MODEL_IGNORE_DRIFT,
-        }
-
-    @pytest.fixture(scope="class", autouse=True)
-    def setup(self, project):
-        run_dbt(["run", "--full-refresh"])
-
-    def test_table_with_column_drift_ignored(self, project):
-        """With on_schema_drift='ignore', column drift should not cause an error."""
-        set_model_file(project, relation(project, "my_table"), TABLE_MODEL_IGNORE_DRIFT_CHANGED)
-        result = run_dbt(["run"])
-        # All models should succeed (skip)
-        assert len(result) == 2  # source + my_table
-        for r in result:
-            assert r.status.name == "Success"
-        # my_table should have been skipped
-        my_table_result = get_result_by_name(result, "my_table")
-        assert my_table_result.message == "SKIP"
-
 
 # -- streaming_table restart under on_schema_drift='ignore' --
 
@@ -544,12 +435,12 @@ class TestStreamingRestartUnderIgnore(ConfluentFixtures):
     column drift on the restart path.
 
     The skip path (healthy statement) short-circuits before any drift check, so 'ignore' is total
-    there — that's covered by TestIgnoreSchemaDrift on the cheap CTAS table. But streaming_table is
-    recoverable: when its INSERT is missing or terminal, the materialization re-submits the INSERT
-    against the *existing* table. If the model's columns have actually drifted, that INSERT, which
-    names the yml columns, would either fail at Flink with a cryptic "Unknown target column" error
-    or write NULL into a table column the model no longer selects, without an error. So the restart
-    path runs a columns-only drift check even under 'ignore' and surfaces a clear dbt drift error.
+    there. But streaming_table is recoverable: when its INSERT is missing or terminal, the
+    materialization re-submits the INSERT against the *existing* table. If the model's columns have
+    actually drifted, that INSERT, which names the yml columns, would either fail at Flink with a
+    cryptic "Unknown target column" error or write NULL into a table column the model no longer
+    selects, without an error. So the restart path runs a columns-only drift check even under
+    'ignore' and surfaces a clear dbt drift error.
     """
 
     @pytest.fixture(scope="class")
@@ -593,7 +484,11 @@ class TestStreamingRestartUnderIgnore(ConfluentFixtures):
 
 
 class TestInvalidOnSchemaChange(ConfluentFixtures):
-    """Invalid on_schema_drift values should raise a clear error."""
+    """Invalid on_schema_drift values should raise a clear error.
+
+    Tested on a streaming_source: a `table` model accepts on_schema_drift and ignores it (it has no
+    drift check), so the value is only validated on the drift-checked materializations' skip path.
+    """
 
     @pytest.fixture(scope="class")
     def project_config_update(self, unique_schema):
@@ -604,13 +499,18 @@ class TestInvalidOnSchemaChange(ConfluentFixtures):
     @pytest.fixture(scope="class")
     def models(self):
         return {
-            "source_for_drift.sql": SOURCE_FOR_DRIFT,
-            "my_table.sql": """
+            "my_source.sql": """
 {{ config(
-    materialized='table',
+    materialized='streaming_source',
+    connector='faker',
+    with={
+        'rows-per-second': '1',
+        'number-of-rows': '100',
+    },
     on_schema_drift='append_new_columns'
 ) }}
-select order_id, price, order_time from {{ ref('source_for_drift') }}
+`id` BIGINT,
+`value` STRING
 """,
         }
 
@@ -621,34 +521,17 @@ select order_id, price, order_time from {{ ref('source_for_drift') }}
     def test_invalid_on_schema_drift_value(self, project):
         """Invalid on_schema_drift value should raise an error."""
         result = run_dbt(["run"], expect_pass=False)
-        my_table_result = get_result_by_name(result, "my_table")
-        assert my_table_result is not None
-        assert my_table_result.status.name == "Error"
-        assert "Invalid value for on_schema_drift" in my_table_result.message
-        assert "append_new_columns" in my_table_result.message
-        assert "Expected 'ignore' or 'fail'" in my_table_result.message
+        my_source_result = get_result_by_name(result, "my_source")
+        assert my_source_result is not None
+        assert my_source_result.status.name == "Error"
+        assert "Invalid value for on_schema_drift" in my_source_result.message
+        assert "append_new_columns" in my_source_result.message
+        assert "Expected 'ignore' or 'fail'" in my_source_result.message
 
 
 # ---------------------------------------------------------------------------
-# distributed_by drift — one shared setup across all three materializations
+# distributed_by drift
 # ---------------------------------------------------------------------------
-
-# -- table (CTAS) --
-DIST_CTAS_BASELINE = """
-{{ config(
-    materialized='table',
-    distributed_by={'columns': ['order_id'], 'buckets': 4},
-) }}
-select order_id, price, order_time from {{ ref('source_for_drift') }}
-"""
-
-DIST_CTAS_DIFFERENT_COLUMN = """
-{{ config(
-    materialized='table',
-    distributed_by={'columns': ['price'], 'buckets': 4},
-) }}
-select order_id, price, order_time from {{ ref('source_for_drift') }}
-"""
 
 # -- streaming_source --
 DIST_SOURCE_BASELINE = """
@@ -687,15 +570,13 @@ WATERMARK FOR order_time AS order_time - INTERVAL '5' SECOND
 
 
 class TestDistributedBySchemaDrift(ConfluentFixtures):
-    """End-to-end `distributed_by` drift wiring on the table (CTAS) and
-    streaming_source materializations.
+    """End-to-end `distributed_by` drift wiring on the streaming_source materialization.
 
-    One class-scoped full-refresh creates a distributed baseline for each; the
-    drift test then mutates both distribution column lists and asserts the
-    check fires. streaming_table is intentionally omitted here: its drift path
-    is identical to the CTAS table's (both are `has_select_query=true`), and a
-    live streaming_table costs ~2 min of compute-pool provisioning per setup —
-    its end-to-end drift wiring is proven once in TestSchemaDriftDetection.
+    One class-scoped full-refresh creates a distributed baseline; the drift test then mutates its
+    distribution column list and asserts the check fires. streaming_table is intentionally omitted
+    here: a live streaming_table costs ~2 min of compute-pool provisioning per setup, its
+    distribution drift is unit-tested (test_schema_drift_macros.py), and its end-to-end drift
+    wiring is proven once in TestSchemaDriftDetection.
 
     A passing test_second_run_skips implicitly proves the DISTRIBUTED BY clause
     rendered correctly — otherwise the unchanged second run would itself drift.
@@ -714,7 +595,6 @@ class TestDistributedBySchemaDrift(ConfluentFixtures):
     def models(self):
         return {
             "source_for_drift.sql": SOURCE_FOR_DRIFT,
-            "dist_drift_ctas.sql": DIST_CTAS_BASELINE,
             "dist_drift_source.sql": DIST_SOURCE_BASELINE,
         }
 
@@ -723,42 +603,34 @@ class TestDistributedBySchemaDrift(ConfluentFixtures):
         run_dbt(["run", "--full-refresh"])
 
     def test_second_run_skips(self, project, monkeypatch):
-        """Re-running with the same distribution must skip cleanly for both
-        materializations — also proves both DISTRIBUTED BY clauses rendered.
-        With distributed_by set, the metadata query also reads the distribution
-        columns, and only those."""
+        """Re-running with the same distribution must skip cleanly — also proves the
+        DISTRIBUTED BY clause rendered. With distributed_by set, the metadata query also reads
+        the distribution columns, and only those."""
         submitted = capture_submitted_statement_properties(monkeypatch)
         results = run_dbt(["run"])
-        assert len(results) == 3
+        assert len(results) == 2
         for r in results:
             assert r.message == "SKIP", f"{r.node.name} was not skipped (message: {r.message})"
-        (ctas_metadata,) = drift_queries(submitted, "dist_drift_ctas")
         source_metadata, source_columns = drift_queries(submitted, "dist_drift_source")
-        for metadata in (ctas_metadata, source_metadata):
-            assert views_read(metadata) == ["COLUMNS", "TABLES", "TABLE_OPTIONS"]
-            assert "DISTRIBUTION_ORDINAL_POSITION IS NOT NULL" in metadata
+        assert views_read(source_metadata) == ["COLUMNS", "TABLES", "TABLE_OPTIONS"]
+        assert "DISTRIBUTION_ORDINAL_POSITION IS NOT NULL" in source_metadata
         assert views_read(source_columns) == ["COLUMNS"]
         # The distribution columns ride in the metadata query, so distributed_by adds no
         # round-trip.
-        expected_reads = {"dist_drift_ctas": 1, "dist_drift_source": 3, "source_for_drift": 3}
+        expected_reads = {"dist_drift_source": 3, "source_for_drift": 3}
         assert {
             model: len(information_schema_statements(submitted, model)) for model in expected_reads
         } == expected_reads
 
     def test_distribution_drift_detected(self, project):
-        """Both materializations' distribution drifted at once, in a single run
-        (see TestSchemaDriftDetection.test_column_drift_detected for why one run
-        rather than two)."""
-        set_model_file(project, relation(project, "dist_drift_ctas"), DIST_CTAS_DIFFERENT_COLUMN)
+        """A changed distribution column list must drift."""
         set_model_file(
             project, relation(project, "dist_drift_source"), DIST_SOURCE_DIFFERENT_COLUMN
         )
         try:
             result = run_dbt(["run"], expect_pass=False)
-            assert_distribution_drift_error(result, "dist_drift_ctas")
             assert_distribution_drift_error(result, "dist_drift_source")
         finally:
-            set_model_file(project, relation(project, "dist_drift_ctas"), DIST_CTAS_BASELINE)
             set_model_file(project, relation(project, "dist_drift_source"), DIST_SOURCE_BASELINE)
 
 
@@ -832,108 +704,6 @@ class TestDistributedByDefaultIsNotChecked(ConfluentFixtures):
 # The dry-run pair against real tables
 # ---------------------------------------------------------------------------
 
-# Shapes whose query type differs from the stored type only in what the drift check ignores:
-# an unchanged re-run must SKIP on the dry-run path. The literals and casts are NOT NULL in the
-# query (top-level, ignored). The string MAP keys (CHAR(1), VARCHAR(5), and a nullable CHAR(1)
-# from nullif) are all stored as VARCHAR(2147483647) NOT NULL, which they fit in (dry_run_types);
-# the INT key keeps its type.
-DRY_RUN_TYPES_MODEL = """
-{{ config(materialized='table') }}
-select
-  cast(1 as bigint) as id,
-  cast(12.5 as decimal(10, 2)) * 2 as price_x2,
-  'abc' as char_literal,
-  cast(1 as tinyint) as tiny,
-  x'0102' as bin,
-  cast(time '12:00:00.123' as time(3)) as t3,
-  cast(timestamp '2024-01-01 00:00:00' as timestamp(0)) as ts0,
-  cast(null as timestamp_ltz(3)) as ts_ltz,
-  array[1, 2] as int_array,
-  array['a', 'b'] as char_array,
-  map[cast('a' as string), 1] as string_keyed_map,
-  map['a', 1] as char_keyed_map,
-  map[cast('a' as varchar(5)), 1] as varchar5_keyed_map,
-  map[nullif('a', 'b'), 1] as nullable_char_keyed_map,
-  map[1, cast('v' as string)] as int_keyed_map,
-  cast(row(1, 'b') as row<`a` int, `b` string>) as named_row
-"""
-
-# A CTE: the dry-run takes the SELECT as written, with no wrapper.
-DRY_RUN_CTE_MODEL = """
-{{ config(materialized='table') }}
-with base as (
-  select cast(1 as bigint) as id, cast(12.5 as decimal(10, 2)) as price
-)
-select id, price * 2 as price_x2 from base
-"""
-
-# No SELECT a table accepts makes the dry-runs decline (every query has a result schema, and a
-# CTAS rejects duplicate column names), so the test forces the fallback for this model (see
-# _decline_forced_fallback).
-FORCED_FALLBACK_MODEL = """
-{{ config(materialized='table') }}
-select cast(1 as bigint) as id, cast(1 as smallint) as small
-"""
-
-_ORIGINAL_GET_COLUMNS_FROM_DRY_RUN = ConfluentAdapter.get_columns_from_dry_run
-
-
-def _decline_forced_fallback(self, relation, *args, **kwargs):
-    """Resolve as usual, both dry-runs included, then decline forced_fallback's columns, the
-    way a dry-run with no result schema would."""
-    columns = _ORIGINAL_GET_COLUMNS_FROM_DRY_RUN(self, relation, *args, **kwargs)
-    return None if relation.identifier == physical_name("forced_fallback") else columns
-
-
-class TestDryRunTypesDoNotFalselyDrift(ConfluentFixtures):
-    """An unchanged re-run must SKIP on both the dry-run path (NOT NULL, nested types, MAP
-    keys, precision-changing expressions, a CTE) and the fallback path (forced)."""
-
-    @pytest.fixture(scope="class")
-    def project_config_update(self, unique_schema):
-        return {"models": {"+schema": unique_schema}}
-
-    @pytest.fixture(scope="class")
-    def models(self):
-        return {
-            "dry_run_types.sql": DRY_RUN_TYPES_MODEL,
-            "dry_run_cte.sql": DRY_RUN_CTE_MODEL,
-            "forced_fallback.sql": FORCED_FALLBACK_MODEL,
-        }
-
-    @pytest.fixture(scope="class", autouse=True)
-    def setup(self, project):
-        run_dbt(["run", "--full-refresh"])
-
-    def test_unchanged_rerun_skips_on_both_paths(self, project, monkeypatch):
-        monkeypatch.setattr(ConfluentAdapter, "get_columns_from_dry_run", _decline_forced_fallback)
-        submitted = capture_submitted_statement_properties(monkeypatch)
-        results = run_dbt(["run"])
-        assert len(results) == 3
-        for r in results:
-            assert r.message == "SKIP", f"{r.node.name} was not skipped (message: {r.message})"
-        # Every model dry-ran (a unit test pins both dry-runs); forced_fallback's columns were
-        # then declined, so only it fell back to a temp table.
-        assert dry_run_models(submitted) == {"dry_run_types", "dry_run_cte", "forced_fallback"}
-        assert drift_temp_tables_created(
-            submitted, project.adapter, "dry_run_types", "dry_run_cte", "forced_fallback"
-        ) == {"forced_fallback"}
-        # The forced fallback reads the metadata once, before the dry-runs, then only COLUMNS
-        # after its temp table.
-        assert [views_read(sql) for sql in drift_queries(submitted, "forced_fallback")] == [
-            ["TABLES", "TABLE_OPTIONS"],
-            ["COLUMNS"],
-        ]
-        expected_reads = {"dry_run_types": 1, "dry_run_cte": 1, "forced_fallback": 3}
-        assert {
-            model: len(information_schema_statements(submitted, model)) for model in expected_reads
-        } == expected_reads
-        assert_tables_absent(
-            project,
-            project.adapter.generate_schema_check_temp_name(physical_name("forced_fallback")),
-        )
-
-
 # -- A streaming_table built from yml columns --
 
 YML_STREAMING_TABLE_MODEL = """
@@ -989,8 +759,7 @@ class TestYmlStreamingTableNullabilityAndTypes(ConfluentFixtures):
     differs from the SELECT's (price is nullable in the source but not_null in yml; qty is NOT
     NULL in the query but nullable in yml), which must not drift. A SELECT type that differs
     from the yml type must drift. No nested NOT NULL here: dbt-confluent rejects NOT NULL
-    anywhere in a yml data_type (validate_column_data_types), so TestNestedNullabilityDrifts
-    covers it with a table model."""
+    anywhere in a yml data_type (validate_column_data_types)."""
 
     @pytest.fixture(scope="class")
     def project_config_update(self, unique_schema):
@@ -1293,52 +1062,3 @@ class TestFlinkReportsOptionValuesAsListed(ConfluentFixtures):
         finally:
             for name in names:
                 project.run_sql(f"DROP TABLE IF EXISTS `{name}`")
-
-
-# -- Nested nullability, with a table model --
-
-NESTED_NULLABILITY_MODEL = """
-{{ config(materialized='table') }}
-select cast(1 as bigint) as id, cast(array['a'] as array<string not null>) as tags
-"""
-
-# The array's elements are now nullable.
-NESTED_NULLABILITY_MODEL_DRIFTED = """
-{{ config(materialized='table') }}
-select cast(1 as bigint) as id, cast(array['a'] as array<string>) as tags
-"""
-
-
-class TestNestedNullabilityDrifts(ConfluentFixtures):
-    """NOT NULL inside a composite type is part of the stored type, so dropping it must drift,
-    and the message spells both sides the way FULL_DATA_TYPE does."""
-
-    @pytest.fixture(scope="class")
-    def project_config_update(self, unique_schema):
-        return {"models": {"+schema": unique_schema}}
-
-    @pytest.fixture(scope="class")
-    def models(self):
-        return {"nested_nullability.sql": NESTED_NULLABILITY_MODEL}
-
-    @pytest.fixture(scope="class", autouse=True)
-    def setup(self, project):
-        run_dbt(["run", "--full-refresh"])
-
-    def test_dropping_a_nested_not_null_drifts(self, project):
-        set_model_file(
-            project, relation(project, "nested_nullability"), NESTED_NULLABILITY_MODEL_DRIFTED
-        )
-        try:
-            results = run_dbt(["run"], expect_pass=False)
-            assert_drift_error(results, "nested_nullability")
-            message = get_result_by_name(results, "nested_nullability").message
-            assert (
-                "column type: 'tags' existing='ARRAY<VARCHAR(2147483647) NOT NULL>', "
-                "expected='ARRAY<VARCHAR(2147483647)>'"
-            ) in message
-            assert "'id'" not in message
-        finally:
-            set_model_file(
-                project, relation(project, "nested_nullability"), NESTED_NULLABILITY_MODEL
-            )
