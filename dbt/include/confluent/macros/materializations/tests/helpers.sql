@@ -20,3 +20,7 @@
     ) dbt_internal_test_with_fallback
 {%- endmacro %}
 
+{# Loads a unit test fixture's rows (the body from the CTE stripper) into its temp table. #}
+{% macro insert_unit_test_fixture(temp_relation, body) -%}
+  INSERT INTO {{ temp_relation }} {{ body }}
+{%- endmacro %}
