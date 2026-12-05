@@ -427,8 +427,8 @@ concept page for the underlying execution model.
 Every run rebuilds the table, as dbt's own `table` materialization does: whatever exists under the
 model's name is dropped, then the `CREATE TABLE ... AS SELECT` runs again. A change to the model's
 SQL, columns or `distributed_by` takes effect on the next run, without `--full-refresh`. To rebuild
-only some tables, limit the run with `--select` or `--state` (for example
-`dbt run --select state:modified`).
+only some tables, limit the run with `--select` (for example
+`dbt run --select state:modified --state path/to/previous/artifacts`).
 
 Each rebuild permanently deletes the table's backing Kafka topic and all of its data, and creates a
 new one:

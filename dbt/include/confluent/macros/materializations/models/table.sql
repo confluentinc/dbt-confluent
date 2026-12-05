@@ -29,7 +29,7 @@
   {%- if existing_kind == 'materialized_table' and not should_full_refresh() -%}
     {% set msg %}
 Model '{{ this.identifier }}' already exists as a Flink materialized table, which this `table` model won't replace on a plain run.
-Run with --full-refresh to drop it and rebuild it as a regular table (this permanently deletes the materialized table's backing Kafka topic and its data), or set materialized='materialized_table' on the model.
+Run with --full-refresh to drop it and rebuild it as a regular table (this permanently deletes the materialized table's backing Kafka topic and its data; a `full_refresh: false` config on the model overrides the flag, so remove it first), or set materialized='materialized_table' on the model.
     {% endset %}
     {% do exceptions.raise_compiler_error(msg) %}
   {%- endif -%}
