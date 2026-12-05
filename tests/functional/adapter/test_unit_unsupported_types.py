@@ -6,12 +6,14 @@ Every tested model here is a view that is never built with `dbt run`; only the `
 """
 
 import re
+from collections.abc import Iterator
 
 import pytest
 from confluent_sql.statement import Schema
 
 from dbt.adapters.confluent.connections import ConfluentConnectionManager
 from dbt.tests.fixtures.project import TestProjInfo
+from dbt.tests.util import run_dbt
 from tests.functional.adapter.test_unit_tested_model_columns import (
     _TestedModelColumnsTest,
     schema_yml,
@@ -121,3 +123,141 @@ class TestPrimaryKeyColumnNamedInExpect(_TestedModelColumnsTest):
         ]
         assert any(cast_type.strip().upper() == "BIGINT" for cast_type in casts), casts
         assert not any("NOT NULL" in cast_type.upper() for cast_type in casts), casts
+
+
+# The fragments the unsupported-type error must carry when `expect` names a constructed column.
+SAYS_NOTHING_CAN_BE_CAST = "no YAML value can be cast"
+ADVISES_OMITTING = "omit"
+SUGGESTS_CONTRACT = "contract"
+
+
+def assert_unsupported_type_error(
+    message: str, column: str, type_root: str, forbid_parser_error: bool = True
+) -> None:
+    assert f"'{column}'" in message
+    assert type_root in message
+    assert SAYS_NOTHING_CAN_BE_CAST in message
+    assert ADVISES_OMITTING in message
+    assert SUGGESTS_CONTRACT not in message.lower()
+    if forbid_parser_error:
+        assert "parse" not in message.lower()
+
+
+class _ConstructedColumnNamedInExpect(_TestedModelColumnsTest):
+    """The tested model selects one constructed column that `expect` names. Subclasses set the
+    trigger: the column's SELECT expression, its dry-run type root, and the `expect` row."""
+
+    COLUMN_NAME = "constructed"
+    COLUMN_SELECT: str  # a SELECT expression over the given input's `id` / `val`
+    TYPE_ROOT: str  # as the dry run reports it
+    EXPECT_ROW: str
+    EXTRA_CONFIG = ""
+    MODEL = "tut_named"
+
+    @pytest.fixture(scope="class", autouse=True)
+    def models(self) -> Iterator[dict[str, str]]:
+        select_list = f"id, {self.COLUMN_SELECT} as {self.COLUMN_NAME}"
+        yield {
+            **self.SOURCES,
+            f"{self.MODEL}.sql": view_model(select_list, extra_config=self.EXTRA_CONFIG),
+            "schema.yml": schema_yml(unit_test_yml(self.MODEL, self.EXPECT_ROW)),
+        }
+
+    def test_fails_with_the_unsupported_type_error(self, project: TestProjInfo) -> None:
+        results = run_dbt(["test", "--select", "test_type:unit"], expect_pass=False)
+
+        (result,) = results
+        assert_unsupported_type_error(result.message, self.COLUMN_NAME, self.TYPE_ROOT)
+
+
+class TestArrayNamedInExpect(_ConstructedColumnNamedInExpect):
+    COLUMN_SELECT = "array[id, val]"
+    TYPE_ROOT = "ARRAY"
+    EXPECT_ROW = "{id: 1, constructed: [1, 3]}"
+
+
+class TestMapNamedInExpect(_ConstructedColumnNamedInExpect):
+    COLUMN_SELECT = "map[id, val]"
+    TYPE_ROOT = "MAP"
+    EXPECT_ROW = "{id: 1, constructed: {1: 3}}"
+
+
+class TestRowNamedInExpect(_ConstructedColumnNamedInExpect):
+    COLUMN_SELECT = "row(id, val)"
+    TYPE_ROOT = "ROW"
+    EXPECT_ROW = "{id: 1, constructed: {EXPR$0: 1, EXPR$1: 3}}"
+
+
+class TestIntervalDayTimeNamedInExpect(_ConstructedColumnNamedInExpect):
+    COLUMN_SELECT = "interval '1' day"
+    TYPE_ROOT = "INTERVAL_DAY_TIME"
+    EXPECT_ROW = "{id: 1, constructed: '1 00:00:00'}"
+
+
+class TestIntervalYearMonthNamedInExpect(_ConstructedColumnNamedInExpect):
+    COLUMN_SELECT = "interval '1' month"
+    TYPE_ROOT = "INTERVAL_YEAR_MONTH"
+    EXPECT_ROW = "{id: 1, constructed: '0-1'}"
+
+
+class TestMultisetNamedInExpect(_ConstructedColumnNamedInExpect):
+    # A multiset is only producible as an aggregate, so the view groups by `id`.
+    COLUMN_SELECT = "collect(val)"
+    TYPE_ROOT = "MULTISET"
+    EXPECT_ROW = "{id: 1, constructed: {3: 1}}"
+    EXTRA_CONFIG = ""
+
+    @pytest.fixture(scope="class", autouse=True)
+    def models(self) -> Iterator[dict[str, str]]:
+        sql = view_model(f"id, {self.COLUMN_SELECT} as {self.COLUMN_NAME}") + " group by id"
+        yield {
+            **self.SOURCES,
+            f"{self.MODEL}.sql": sql,
+            "schema.yml": schema_yml(unit_test_yml(self.MODEL, self.EXPECT_ROW)),
+        }
+
+
+class TestEnforcedContractDeclaringConstructedTypes(_TestedModelColumnsTest):
+    """The contract is never consulted, so declared spellings (`ARRAY<INT>`, `INT ARRAY`) are
+    never parsed and the error is the same as without a contract."""
+
+    ANGLE, POSTFIX = "tut_enforced_angle", "tut_enforced_postfix"
+    ARRAY_SELECT = "cast(array[1, 2] as array<int>)"
+    MODELS = {
+        f"{ANGLE}.sql": view_model(
+            f"id, {ARRAY_SELECT} as tags", extra_config=", contract={'enforced': true}"
+        ),
+        f"{POSTFIX}.sql": view_model(
+            f"id, {ARRAY_SELECT} as tags", extra_config=", contract={'enforced': true}"
+        ),
+    }
+    EXPECT_ROW = "{id: 1, tags: [1, 2]}"
+    SCHEMA_YML = schema_yml(
+        unit_test_yml(ANGLE, EXPECT_ROW),
+        unit_test_yml(POSTFIX, EXPECT_ROW),
+        models_yml=f"""
+models:
+  - name: {ANGLE}
+    config: {{contract: {{enforced: true}}}}
+    columns:
+      - name: id
+        data_type: bigint
+      - name: tags
+        data_type: ARRAY<INT>
+  - name: {POSTFIX}
+    config: {{contract: {{enforced: true}}}}
+    columns:
+      - name: id
+        data_type: bigint
+      - name: tags
+        data_type: INT ARRAY
+""",
+    )
+
+    @pytest.mark.parametrize("model", [ANGLE, POSTFIX])
+    def test_fails_with_the_unsupported_type_error(
+        self, project: TestProjInfo, model: str
+    ) -> None:
+        (result,) = run_dbt(["test", "--select", f"test_{model}"], expect_pass=False)
+
+        assert_unsupported_type_error(result.message, "tags", "ARRAY")
