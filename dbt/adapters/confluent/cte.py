@@ -1,5 +1,6 @@
 """CTE handling for unit tests: removing the fixture CTEs dbt-core injects."""
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -138,3 +139,41 @@ def strip_fixture_ctes(sql: str, fixture_names: set[str]) -> str:
     if not kept:
         return rest
     return f"with{' recursive' if recursive else ''} {', '.join(kept)} {rest}"
+
+
+_NULL_DEFAULT = re.compile(r"(?is)null|cast\s*\(\s*null\s+as\s.*\)")
+_ITEM = re.compile(r"(?is)(.*)\bas\s+`((?:[^`]|``)+)`\s*")
+_ROW_BOUNDARY = frozenset({"SELECT", "UNION", "LIMIT"})
+
+
+def fixture_supplied_columns(body: str) -> list[str]:
+    """The columns some row of a fixture body supplies a value for, in first-seen order.
+
+    dbt-core renders every live column into every row, an omitted one as the null default
+    `cast(null as <type>) as `col``; a column counts as supplied unless it is that (or a bare
+    `null`) in every row. The scan is lexical: parentheses, backtick names and string literals
+    are tokens, so none of their contents can split an item.
+    """
+    supplied: dict[str, None] = {}
+    depth = 0
+    item: list[str] = []
+
+    def flush() -> None:
+        match = _ITEM.fullmatch("".join(item).strip())
+        item.clear()
+        if match and not _NULL_DEFAULT.fullmatch(match[1].strip()):
+            supplied[match[2].replace("``", "`")] = None
+
+    for ttype, value in sqlparse.lexer.tokenize(body):
+        if ttype in sqlparse.tokens.Comment:
+            continue
+        if depth == 0 and (
+            value == ","
+            or (ttype in sqlparse.tokens.Keyword and value.split()[0].upper() in _ROW_BOUNDARY)
+        ):
+            flush()
+            continue
+        depth += {"(": 1, ")": -1}.get(value, 0) if ttype in sqlparse.tokens.Punctuation else 0
+        item.append(value)
+    flush()
+    return list(supplied)

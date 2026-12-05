@@ -14,8 +14,10 @@ from confluent_sql.statement import Schema
 from dbt.adapters.confluent.connections import ConfluentConnectionManager
 from dbt.tests.fixtures.project import TestProjInfo
 from dbt.tests.util import run_dbt
+from tests.functional.adapter.fixtures import ConfluentFixtures
 from tests.functional.adapter.test_unit_tested_model_columns import (
     _TestedModelColumnsTest,
+    is_fixture_check,
     schema_yml,
     unit_test_yml,
     view_model,
@@ -95,7 +97,8 @@ class TestPrimaryKeyColumnNamedInExpect(_TestedModelColumnsTest):
             manager: ConfluentConnectionManager, sql: str, *args, **kwargs
         ) -> Schema | None:
             schema = real_dry_run(manager, sql, *args, **kwargs)
-            recorded["schemas"].append(schema)
+            if not is_fixture_check(sql):  # only the tested model's own query
+                recorded["schemas"].append(schema)
             return schema
 
         def add_query(manager: ConfluentConnectionManager, sql: str, *args, **kwargs):
@@ -261,3 +264,78 @@ models:
         (result,) = run_dbt(["test", "--select", f"test_{model}"], expect_pass=False)
 
         assert_unsupported_type_error(result.message, "tags", "ARRAY")
+
+
+GIVEN_ARRAY_INPUT = "tut_array_input"
+# A null-typed ARRAY column is nullable, so the fixture default `cast(null as ARRAY<...>)` can be
+# inserted (an `array[...]` literal is NOT NULL).
+GIVEN_ARRAY_INPUT_SQL = """
+{{ config(materialized='table') }}
+select cast(1 as bigint) as id, cast(3 as bigint) as val, cast(null as array<bigint>) as tags
+"""
+GIVEN_ARRAY_MODEL = "tut_array_given"
+GIVEN_ARRAY_MODEL_SQL = f"""
+{{{{ config(materialized='view') }}}}
+select id, val * 2 as doubled from {{{{ ref('{GIVEN_ARRAY_INPUT}') }}}}
+"""
+
+# The unsupported column, as the live input's dry run names and types it.
+GIVEN_ARRAY_COLUMN = "tags"
+GIVEN_ARRAY_TYPE_ROOT = "ARRAY"
+# The fragment saying a `given` row cannot supply the value.
+SAYS_GIVEN_CANNOT_SUPPLY = "cannot be supplied"
+
+
+def given_array_schema_yml(given_row: str) -> str:
+    return f"""
+unit_tests:
+  - name: test_{GIVEN_ARRAY_MODEL}
+    model: {GIVEN_ARRAY_MODEL}
+    given:
+      - input: ref('{GIVEN_ARRAY_INPUT}')
+        rows:
+          - {given_row}
+    expect:
+      rows:
+        - {{id: 1, doubled: 6}}
+"""
+
+
+class _GivenArrayInputTest(ConfluentFixtures):
+    """The live `given` input is a table with an ARRAY column, built with `dbt run`; the tested
+    model is a view that never names it. Subclasses set the `given` row."""
+
+    GIVEN_ROW: str
+
+    @pytest.fixture(scope="class", autouse=True)
+    def models(self) -> Iterator[dict[str, str]]:
+        yield {
+            f"{GIVEN_ARRAY_INPUT}.sql": GIVEN_ARRAY_INPUT_SQL,
+            f"{GIVEN_ARRAY_MODEL}.sql": GIVEN_ARRAY_MODEL_SQL,
+            "schema.yml": given_array_schema_yml(self.GIVEN_ROW),
+        }
+
+    @pytest.fixture(scope="class", autouse=True)
+    def built_input(self, project: TestProjInfo, models: dict[str, str]) -> None:
+        run_dbt(["run", "--select", GIVEN_ARRAY_INPUT])
+
+
+class TestGivenRowSuppliesUnsupportedColumn(_GivenArrayInputTest):
+    GIVEN_ROW = "{id: 1, val: 3, tags: [1, 2]}"
+
+    def test_fails_naming_the_column_not_a_parser_error(self, project: TestProjInfo) -> None:
+        (result,) = run_dbt(["test", "--select", "test_type:unit"], expect_pass=False)
+
+        message = result.message
+        assert f"'{GIVEN_ARRAY_COLUMN}'" in message
+        assert GIVEN_ARRAY_TYPE_ROOT in message
+        assert SAYS_GIVEN_CANNOT_SUPPLY in message
+        assert "parse" not in message.lower()
+        assert SUGGESTS_CONTRACT not in message.lower()
+
+
+class TestGivenRowsOmitUnsupportedColumn(_GivenArrayInputTest):
+    GIVEN_ROW = "{id: 1, val: 3}"
+
+    def test_passes_since_the_column_defaults_to_null(self, project: TestProjInfo) -> None:
+        run_dbt(["test", "--select", "test_type:unit"])
