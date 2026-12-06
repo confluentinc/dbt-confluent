@@ -24,6 +24,20 @@ Every type root the dry run reports (probed live, 2026-12-05):
                                                      into an UnknownColumnTypeError naming the
                                                      column)
 
+Roots left out of the table because no result schema can contain them (probed live with
+`sql.dry-run` on 2026-12-06):
+
+  NULL                Flink rejects an untyped NULL ("Illegal use of 'NULL'") before reporting a
+                      schema, and CAST and CREATE TABLE have no NULL type
+  DISTINCT_TYPE       Confluent has no user-defined types: CREATE TYPE is a parse error
+  STRUCTURED_TYPE     the same, and its UDF docs say "Flink doesn't support user-defined
+                      structured types"
+  DESCRIPTOR          only a table-function argument; the TUMBLE, HOP, CUMULATE and SESSION
+                      output schemas have no such column
+  SYMBOL, UNRESOLVED  planner-internal; CAST and CREATE TABLE reject the names
+
+If Confluent ever reports one, `get_ddl_type` raises UnknownColumnTypeError naming the column.
+
 TIMESTAMP(9) and TIMESTAMP_LTZ(9) are accepted by CAST but rejected by DDL (an Avro precision
 limit, server-side); they are still spelled as reported.
 
