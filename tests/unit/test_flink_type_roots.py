@@ -3,7 +3,7 @@ tests and, where a query can produce it, the functional tests.
 
 `flink_type_roots.json` lists every `LogicalTypeRoot` in Confluent's build of Flink. Regenerate it
 with `tools/LogicalTypeRoots.java` (its header says how). A root Flink adds fails these tests until
-someone classifies it or lists it under `UNCLASSIFIED`.
+someone classifies it or lists it under `CANNOT_REACH_A_RESULT_SCHEMA`.
 """
 
 import json
@@ -20,17 +20,22 @@ from tests.unit.test_column_types import CONSTRUCTED, NO_DDL_SPELLING, RENDERABL
 FIXTURE = json.loads(Path(__file__).with_name("flink_type_roots.json").read_text())
 ALL_ROOTS: list[str] = FIXTURE["roots"]
 
-# Roots `classify_type` doesn't know, so it raises ValueError. None has been seen in a dry run.
-# Classify one (and move its Cases into test_column_types.py) once a probe shows what the dry run
-# reports for it.
-NEVER_SEEN_IN_A_DRY_RUN = "never seen in a dry run"
-UNCLASSIFIED = {
-    "NULL": "a bare `select null` may report it; not probed",
-    "DISTINCT_TYPE": NEVER_SEEN_IN_A_DRY_RUN + "; needs a user-defined type",
-    "STRUCTURED_TYPE": NEVER_SEEN_IN_A_DRY_RUN + "; a UDF returning a POJO might produce it",
-    "DESCRIPTOR": NEVER_SEEN_IN_A_DRY_RUN + "; only a table-function argument",
-    "SYMBOL": NEVER_SEEN_IN_A_DRY_RUN + "; planner-internal",
-    "UNRESOLVED": NEVER_SEEN_IN_A_DRY_RUN + "; planner-internal",
+# Roots `classify_type` doesn't know, so it raises ValueError. Each was probed live with
+# `sql.dry-run` on 2026-12-06: no query's result schema can contain one. If Confluent ever reports
+# one, `get_ddl_type` raises UnknownColumnTypeError naming the column, which is the cue to
+# classify it (and to move it out of this table and into test_column_types.py).
+CANNOT_REACH_A_RESULT_SCHEMA = {
+    "NULL": "Flink rejects an untyped NULL before it reports a schema ('Illegal use of NULL'), "
+    "and CAST and CREATE TABLE have no NULL type (a parse error)",
+    "DISTINCT_TYPE": "Confluent has no user-defined types: CREATE TYPE is a parse error",
+    "STRUCTURED_TYPE": "Confluent has no user-defined types (CREATE TYPE is a parse error), and "
+    "its UDF docs say 'Flink doesn't support user-defined structured types'",
+    "DESCRIPTOR": "only a table-function argument: the TUMBLE, HOP, CUMULATE and SESSION output "
+    "schemas hold no DESCRIPTOR column, and CAST and CREATE TABLE reject the name",
+    "SYMBOL": "planner-internal: every expression that uses one (TRIM, EXTRACT, TIMESTAMPDIFF, "
+    "FLOOR ... TO) reports an ordinary scalar, and CAST and CREATE TABLE reject the name",
+    "UNRESOLVED": "planner-internal: an unknown type name is a validation error ('Unknown "
+    "identifier'), so it never reaches a result schema",
 }
 
 # The spelling of a column type in `CREATE TABLE` -> its dry-run type root, where they differ.
@@ -54,10 +59,13 @@ FUNCTIONAL_TEST_OF_ROOT = {
     "INTERVAL_DAY_TIME": "TestIntervalDayTimeNamedInExpect",
     "VARIANT": "TestVariantNamedInExpect",
 }
-# No functional test: no plain query is known to produce these types.
+# No functional test, for these reasons (probed live with `sql.dry-run` on 2026-12-06):
 NO_FUNCTIONAL_TEST = {
-    "TIMESTAMP_WITH_TIME_ZONE": "a query can't produce it",
-    "RAW": "needs a UDF or a Java class; not probed",
+    "TIMESTAMP_WITH_TIME_ZONE": "Flink SQL can't declare, cast to or populate it (a parse error); "
+    "Confluent's docs say it appears only as schema metadata",
+    "RAW": "CAST and CREATE TABLE reject it ('The use of RAW types is not supported') and no "
+    "built-in function returns it; only a UDF with a RAW return type could, and that needs an "
+    "uploaded Java artifact",
 }
 
 
@@ -69,7 +77,9 @@ def _class_of(root: str) -> TypeClass:
 
 def _classified_roots(type_class: TypeClass) -> set[str]:
     return {
-        root for root in ALL_ROOTS if root not in UNCLASSIFIED and _class_of(root) is type_class
+        root
+        for root in ALL_ROOTS
+        if root not in CANNOT_REACH_A_RESULT_SCHEMA and _class_of(root) is type_class
     }
 
 
@@ -90,7 +100,7 @@ def test_the_fixture_is_not_empty_and_has_no_duplicates() -> None:
 
 @pytest.mark.parametrize("root", ALL_ROOTS)
 def test_every_root_is_classified_or_listed_as_unclassified(root: str) -> None:
-    if root in UNCLASSIFIED:
+    if root in CANNOT_REACH_A_RESULT_SCHEMA:
         with pytest.raises(ValueError):
             _class_of(root)
     else:
@@ -98,7 +108,7 @@ def test_every_root_is_classified_or_listed_as_unclassified(root: str) -> None:
 
 
 def test_every_unclassified_entry_is_a_root_in_the_fixture() -> None:
-    assert set(UNCLASSIFIED) <= set(ALL_ROOTS)
+    assert set(CANNOT_REACH_A_RESULT_SCHEMA) <= set(ALL_ROOTS)
 
 
 @pytest.mark.parametrize(
