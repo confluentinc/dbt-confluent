@@ -63,16 +63,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from confluent_sql.statement import Column
 from confluent_sql.types import ColumnTypeDefinition
 from dbt_common.exceptions import CompilationError
 
 from dbt.adapters.confluent.column_types import (
     NoDdlSpellingError,
     TypeClass,
+    UnknownColumnTypeError,
     UnsupportedColumnTypeError,
     castable_type,
     classify_type,
     get_ddl_type,
+    reject_supplied_constructed_columns,
     render_type,
     strip_not_null,
 )
@@ -370,6 +373,38 @@ def test_ddl_type_rejection_is_not_the_bare_value_error_of_render_type(case: Cas
         get_ddl_type(COLUMN, case.column_type())
 
 
-def test_ddl_type_of_an_unknown_type_root_is_a_value_error() -> None:
-    with pytest.raises(ValueError, match="FUTURE_TYPE"):
-        get_ddl_type(COLUMN, Case("FUTURE_TYPE").column_type())
+# A type root column_types doesn't know (one Flink added after this table was written): the
+# message names the column and the type, and it is a CompilationError like the other two.
+UNKNOWN_ROOT = "FUTURE_TYPE"
+
+
+def test_ddl_type_of_an_unknown_type_root_names_the_column_and_type() -> None:
+    with pytest.raises(UnknownColumnTypeError) as error:
+        get_ddl_type(COLUMN, Case(UNKNOWN_ROOT).column_type())
+
+    assert COLUMN in str(error.value)
+    assert UNKNOWN_ROOT in str(error.value)
+
+
+def test_castable_type_of_an_unknown_type_root_names_the_column_and_type() -> None:
+    with pytest.raises(UnknownColumnTypeError, match=f"{COLUMN}.*{UNKNOWN_ROOT}"):
+        castable_type(COLUMN, Case(UNKNOWN_ROOT).column_type())
+
+
+def test_unknown_type_error_is_a_compilation_error_distinct_from_the_other_two() -> None:
+    assert issubclass(UnknownColumnTypeError, CompilationError)
+    assert not issubclass(UnknownColumnTypeError, UnsupportedColumnTypeError)
+    assert not issubclass(UnknownColumnTypeError, NoDdlSpellingError)
+
+
+def test_a_given_row_supplying_a_column_of_an_unknown_type_root_names_it() -> None:
+    column = Column(name=COLUMN, type=Case(UNKNOWN_ROOT).column_type())
+
+    with pytest.raises(UnknownColumnTypeError, match=f"{COLUMN}.*{UNKNOWN_ROOT}"):
+        reject_supplied_constructed_columns([column], [COLUMN])
+
+
+def test_a_given_row_not_supplying_a_column_of_an_unknown_type_root_is_fine() -> None:
+    column = Column(name=COLUMN, type=Case(UNKNOWN_ROOT).column_type())
+
+    reject_supplied_constructed_columns([column], [])

@@ -20,6 +20,9 @@ Every type root the dry run reports (probed live, 2026-12-05):
   RAW                               NO_DDL_SPELLING  rejected: "RAW types are not supported"
   VARIANT                           NO_DDL_SPELLING  CAST accepts it, but DDL rejects it
   anything else                     ValueError       a type newer than this table
+                                                     (`get_ddl_type` and `castable_type` turn it
+                                                     into an UnknownColumnTypeError naming the
+                                                     column)
 
 TIMESTAMP(9) and TIMESTAMP_LTZ(9) are accepted by CAST but rejected by DDL (an Avro precision
 limit, server-side); they are still spelled as reported.
@@ -55,6 +58,10 @@ class NoDdlSpellingError(CompilationError):
     """A type Flink can't spell in DDL or CAST."""
 
 
+class UnknownColumnTypeError(CompilationError):
+    """A type root this module doesn't know, such as one a newer Flink added."""
+
+
 _RENDERABLE = frozenset(
     {
         "BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "DECIMAL", "FLOAT", "DOUBLE",
@@ -80,6 +87,18 @@ def classify_type(column_type: ColumnTypeDefinition) -> TypeClass:
     raise ValueError(f"Unknown Flink type {root!r}; column_types doesn't know how to spell it.")
 
 
+def _classify_column(column: str, column_type: ColumnTypeDefinition) -> TypeClass:
+    """`classify_type`, but an unknown root raises an error that names the column."""
+    try:
+        return classify_type(column_type)
+    except ValueError:
+        raise UnknownColumnTypeError(
+            f"Column '{column}' has type {column_type.type}, which dbt-confluent doesn't "
+            f"recognise, so it can't be used in a unit test. Cast it to a supported type in the "
+            f"model's query."
+        ) from None
+
+
 def render_type(column_type: ColumnTypeDefinition) -> str:
     """Spell a RENDERABLE type for DDL, with NOT NULL when it isn't nullable. For CAST, strip the
     NOT NULL with `strip_not_null`. Raises ValueError for any other type."""
@@ -101,7 +120,7 @@ def strip_not_null(rendered: str) -> str:
 def get_ddl_type(column: str, column_type: ColumnTypeDefinition) -> str:
     """The DDL spelling of a column's type, with NOT NULL when it isn't nullable. Raises for a type
     that has none."""
-    type_class = classify_type(column_type)
+    type_class = _classify_column(column, column_type)
     if type_class is TypeClass.CONSTRUCTED:
         raise UnsupportedColumnTypeError(
             f"Column '{column}' has type {column_type.type}, and no YAML value can be cast into "
@@ -129,7 +148,7 @@ def reject_supplied_constructed_columns(
     for column in columns:
         if (
             column.name.lower() in supplied_lower
-            and classify_type(column.type) is TypeClass.CONSTRUCTED
+            and _classify_column(column.name, column.type) is TypeClass.CONSTRUCTED
         ):
             raise UnsupportedColumnTypeError(
                 f"Column '{column.name}' has type {column.type.type}, so a value cannot be "
