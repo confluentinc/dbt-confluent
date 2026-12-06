@@ -1,22 +1,19 @@
 // Lists every Flink LogicalTypeRoot as JSON, read from Confluent's build of flink-table-common.
-// tests/unit/test_column_types.py compares tests/unit/flink_type_roots.json (this tool's output)
-// with the types column_types.py classifies, so a root Flink adds can't go unnoticed.
+// tests/unit/test_flink_type_roots.py compares tests/unit/flink_type_roots.json (this tool's
+// output) with the types column_types.py classifies, so a root Flink adds can't go unnoticed.
 //
-// To regenerate the fixture:
+// To regenerate the fixture, run these from the repository root (the version is the Confluent
+// Flink build the fixture currently records, 2.0-2975-0):
 //
-//   1. Have a JDK 17 or newer on your PATH (the jar is compiled for 17), for example:
-//        mise use -g java@temurin-17
+//   mise use -g java@temurin-17    # once: any JDK 17 or newer (the jar is compiled for 17)
+//   dev-login                      # refreshes your CodeArtifact token in ~/.m2/settings.xml
+//   mvn dependency:get -Dartifact=org.apache.flink:flink-table-common:2.0-2975-0
+//   java tools/LogicalTypeRoots.java org.apache.flink:flink-table-common:2.0-2975-0 \
+//     > tests/unit/flink_type_roots.json
 //
-//   2. Put the jar in your local Maven cache. This needs your Confluent Maven setup, so run
-//      `dev-login` first (it refreshes the CodeArtifact token in ~/.m2/settings.xml):
-//        mvn dependency:get -Dartifact=org.apache.flink:flink-table-common:<version>
-//
-//   3. Run this file with the same version, from the repository root:
-//        java tools/LogicalTypeRoots.java org.apache.flink:flink-table-common:<version> \
-//          > tests/unit/flink_type_roots.json
-//
-//   <version> is the Confluent Flink build to check, such as 2.0-2975-0. It is recorded in the
-//   output's "artifact" field. Review the diff: a new root needs classifying in column_types.py.
+// To check a newer Flink build, put its version in the last two commands instead. It is recorded
+// in the output's "artifact" field. Review the diff afterwards: a new root needs classifying in
+// column_types.py.
 //
 // Output (roots sorted by name, so diffs are stable):
 //
