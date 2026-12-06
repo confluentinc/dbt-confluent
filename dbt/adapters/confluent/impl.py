@@ -828,7 +828,8 @@ class ConfluentAdapter(SQLAdapter):
         the empty fixture table is skipped when no row supplies any column.
 
         Raises:
-            UnsupportedColumnTypeError: naming the column and its type.
+            UnsupportedColumnTypeError, UnknownColumnTypeError: naming the column and its
+                type.
         """
         supplied = fixture_supplied_columns(body)
         if not supplied:
@@ -854,8 +855,8 @@ class ConfluentAdapter(SQLAdapter):
         `expect_columns` no column is strict and nothing is cast.
 
         Raises:
-            UnsupportedColumnTypeError, NoDdlSpellingError: for an `expect_columns` column whose
-                type can't be cast to.
+            UnsupportedColumnTypeError, NoDdlSpellingError, UnknownColumnTypeError: for an
+                `expect_columns` column whose type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
         schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
