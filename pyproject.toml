@@ -31,8 +31,8 @@ classifiers = [
 dependencies = [
   "dbt-core~=1.12.0",
   "dbt-common>=1.37.5,<1.40",
-  "dbt-adapters~=1.24.5",
-  "agate>=1.7.0,<1.10",
+  "dbt-adapters>=1.24.5,<1.26",
+  "agate>=1.7.0,<1.15",
   "confluent-sql~=0.10.0",
 ]
 
