@@ -32,7 +32,11 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
-from .column_types import castable_type, reject_supplied_constructed_columns
+from .column_types import (
+    UnsupportedColumnTypeError,
+    castable_type,
+    reject_supplied_constructed_columns,
+)
 from .cte import ParsedUnitTestCtes, fixture_supplied_columns, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
 from .function_artifacts_repo import FunctionArtifactsRepo
@@ -821,15 +825,35 @@ class ConfluentAdapter(SQLAdapter):
         return self._catalog_filter_table(table, used_schemas)
 
     @available
-    def check_fixture_columns(self, fixture_relation: BaseRelation, body: str) -> None:
-        """Reject a `given` fixture whose rows supply a value for a CONSTRUCTED-type column.
+    def insert_fixture(self, fixture_relation: BaseRelation, insert_sql: str, body: str) -> None:
+        """Run a `given` fixture's INSERT (`insert_sql`, which loads `body` into
+        `fixture_relation`), and explain a failure caused by a value for a CONSTRUCTED-type column.
 
-        Run after `CREATE TABLE <fixture_relation> LIKE ...` and before the INSERT. The dry run of
-        the empty fixture table is skipped when no row supplies any column.
+        A fixture is only examined after Flink rejects its INSERT, so a valid fixture is never
+        refused, whatever its format: a `format: sql` fixture may supply an ARRAY value that a
+        YAML row cannot.
 
         Raises:
-            UnsupportedColumnTypeError: naming the column and its type.
+            UnsupportedColumnTypeError: naming the column and its type, when the INSERT failed
+                and `body` supplies a value for a constructed-type column.
+            DbtDatabaseError: the INSERT's own failure, when that does not explain it.
         """
+        try:
+            self.execute(insert_sql, auto_begin=True)
+        except DbtDatabaseError as insert_error:
+            try:
+                self._reject_supplied_constructed_columns(fixture_relation, body)
+            except UnsupportedColumnTypeError as explanation:
+                raise explanation from insert_error
+            except DbtDatabaseError:
+                pass  # the diagnosis itself failed: the INSERT's error is the one to report
+            raise
+
+    def _reject_supplied_constructed_columns(
+        self, fixture_relation: BaseRelation, body: str
+    ) -> None:
+        """Raise UnsupportedColumnTypeError for a constructed-type column of `fixture_relation`
+        that some row of `body` supplies. Skips the dry run when no row supplies any column."""
         supplied = fixture_supplied_columns(body)
         if not supplied:
             return
