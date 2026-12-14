@@ -40,6 +40,8 @@
       CREATE TABLE {{ temp_relation }} LIKE {{ original_relation }} ( EXCLUDING OPTIONS )
     {%- endcall %}
 
+    {%- do adapter.check_fixture_columns(temp_relation, cte.body) -%}
+
     {% call statement('insert_' ~ loop.index) -%}
       {{ insert_unit_test_fixture(temp_relation, cte.body) }}
     {%- endcall %}

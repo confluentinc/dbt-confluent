@@ -29,8 +29,10 @@ Scalar names come from `dry_run_types.display_type`, except the two spellings it
 display, which are overridden here.
 """
 
+from collections.abc import Iterable
 from enum import Enum
 
+from confluent_sql.statement import Column
 from confluent_sql.types import ColumnTypeDefinition
 from dbt_common.exceptions import CompilationError
 
@@ -110,3 +112,20 @@ def castable_type(column: str, column_type: ColumnTypeDefinition) -> str:
             f"Cast it to a supported type in the model's query."
         )
     return strip_not_null(render_type(column_type))
+
+
+def reject_supplied_constructed_columns(
+    columns: Iterable[Column], supplied: Iterable[str]
+) -> None:
+    """Raise UnsupportedColumnTypeError for a CONSTRUCTED column in `columns` that a `given` row
+    supplies (`supplied`, matched case-insensitively): no YAML value can be cast into it."""
+    supplied_lower = {name.lower() for name in supplied}
+    for column in columns:
+        if (
+            column.name.lower() in supplied_lower
+            and classify_type(column.type) is TypeClass.CONSTRUCTED
+        ):
+            raise UnsupportedColumnTypeError(
+                f"Column '{column.name}' has type {column.type.type}, so a value cannot be "
+                f"supplied for it in a `given` row. Please omit '{column.name}' from the row."
+            )

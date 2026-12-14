@@ -177,6 +177,19 @@ class TestNoReadFromDeployedCopy(_TestedModelColumnsTest):
         self.run_unit_tests()
 
 
+# The unit test materialization dry-runs `select * from <fixture temp table>` once per `given`
+# fixture whose rows supply a column, to reject values for unsupported types.
+FIXTURE_CHECK_PREFIX = "select * from"
+
+
+def is_fixture_check(dry_run_sql: str) -> bool:
+    return dry_run_sql.lstrip().lower().startswith(FIXTURE_CHECK_PREFIX)
+
+
+# TestOneDryRun's single `given` fixture supplies columns.
+FIXTURE_CHECK_DRY_RUNS = 1
+
+
 class TestOneDryRun(_TestedModelColumnsTest):
     """One dry run of `main_sql` per unit test, and the contract's types are not used."""
 
@@ -223,10 +236,13 @@ models:
     ) -> None:
         self.run_unit_tests(f"test_{model}")
 
-        assert len(dry_run_sqls) == 1
+        own_query = [sql for sql in dry_run_sqls if not is_fixture_check(sql)]
+        fixture_checks = [sql for sql in dry_run_sqls if is_fixture_check(sql)]
+        assert len(own_query) == 1
+        assert len(fixture_checks) == FIXTURE_CHECK_DRY_RUNS
         # main_sql reads the fixture temp table, not the tested model's own table
-        assert f"__dbt__cte__{physical_name(SOURCE)}" in dry_run_sqls[0]
-        assert physical_name(model) not in dry_run_sqls[0]
+        assert f"__dbt__cte__{physical_name(SOURCE)}" in own_query[0]
+        assert physical_name(model) not in own_query[0]
 
 
 class TestInternalTypeTranslation(_TestedModelColumnsTest):
