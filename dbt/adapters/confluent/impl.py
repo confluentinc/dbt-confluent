@@ -32,6 +32,8 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
+from .column_types import castable_type, reject_supplied_constructed_columns
+from .cte import ParsedUnitTestCtes, fixture_supplied_columns, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
@@ -819,72 +821,78 @@ class ConfluentAdapter(SQLAdapter):
         return self._catalog_filter_table(table, used_schemas)
 
     @available
-    def get_tested_model_relation(self, tested_node_unique_id, database, schema):
-        """Resolve the tested model's relation from its unique_id.
+    def check_fixture_columns(self, fixture_relation: BaseRelation, body: str) -> None:
+        """Reject a `given` fixture whose rows supply a value for a CONSTRUCTED-type column.
 
-        Unit tests run in a separate manifest where graph.nodes is empty,
-        so we can't look up nodes directly. Instead, we extract the model
-        identifier from the unique_id (format: model.<package>.<name>)
-        and find the relation in the adapter's cache. The prefix mirrors
-        confluent__generate_alias_name.
+        Run after `CREATE TABLE <fixture_relation> LIKE ...` and before the INSERT. The dry run of
+        the empty fixture table is skipped when no row supplies any column.
+
+        Raises:
+            UnsupportedColumnTypeError: naming the column and its type.
         """
-        # unique_id format:
-        #   non-versioned: model.<package>.<name>
-        #   versioned:     model.<package>.<name>.v<version>
-        _, _, name, *v = tested_node_unique_id.split(".")
-        version = f"_{v[0]}" if v and v[0].startswith("v") else ""
-        prefix = self.config.credentials.name_prefix.replace("-", "_")
-        identifier = f"{prefix}{name}{version}"
-        relation = self.get_relation(database, schema, identifier)
-        if relation is None:
-            raise DbtDatabaseError(
-                "Could not find relation for tested model with unique_id "
-                f"'{tested_node_unique_id}'. Looked for relation with identifier "
-                f"'{identifier}' in database '{database}', schema '{schema}'"
-            )
-        return relation
+        supplied = fixture_supplied_columns(body)
+        if not supplied:
+            return
+        schema = self.connections.dry_run_schema(
+            f"select * from {fixture_relation}", execution_mode="snapshot"
+        )
+        if schema is not None:
+            reject_supplied_constructed_columns(schema.columns, supplied)
 
     @available
-    def parse_unit_test_ctes(self, extra_ctes, compiled_sql):
+    def get_tested_model_columns(
+        self, main_sql: str, expect_columns: list[str]
+    ) -> list[ConfluentColumn]:
+        """The tested model's columns, from one snapshot dry run of the unit test's `main_sql`.
+
+        Run after the fixture temp tables exist, since `main_sql` reads them. Nothing about the
+        deployed model, its alias or its contract is consulted, so the model needn't be built.
+        Only a column named in `expect_columns` (matched case-insensitively) is strict: its
+        `data_type` is a type `CAST` accepts (`column_types.castable_type`). Any other column is
+        display-only: its `data_type` is `display_type`'s label, not a CAST target, and its type
+        isn't checked, so the unit test macro must only cast `expect_columns`. With empty
+        `expect_columns` no column is strict and nothing is cast.
+
+        Raises:
+            UnsupportedColumnTypeError, NoDdlSpellingError: for an `expect_columns` column whose
+                type can't be cast to.
+            DbtDatabaseError: if the dry run fails, for example on invalid SQL.
+        """
+        schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
+        if schema is None:
+            raise DbtDatabaseError(
+                f"The dry run of the unit test's query reported no columns: {main_sql}"
+            )
+        strict = {name.lower() for name in expect_columns}
+        return [
+            cast(
+                ConfluentColumn,
+                ConfluentColumn.create(
+                    column.name,
+                    castable_type(column.name, column.type)
+                    if column.name.lower() in strict
+                    else display_type(column.type),
+                ),
+            )
+            for column in schema.columns
+        ]
+
+    @available
+    def parse_unit_test_ctes(
+        self, extra_ctes: Iterable[Mapping[str, Any]], compiled_sql: str
+    ) -> ParsedUnitTestCtes:
         """Parse the CTE information injected by dbt-core for unit tests.
 
         dbt-core compiles unit test fixtures as CTEs with the format:
             " __dbt__cte__<name> as (\n<fixture_sql>\n)"
-        and prepends them to the compiled SQL as:
-            "with <cte1>, <cte2> <main_sql>"
+        and injects them at the start of the compiled SQL's WITH clause (ahead
+        of any CTEs the model defines itself).
 
-        This method extracts each CTE's name, fixture body, and original
-        model identifier, and strips the CTE prefix from the compiled SQL
-        to recover the main query.
-
-        Returns a dict with:
-            - ctes: list of {cte_name, body, original_identifier} dicts
-            - main_sql: the compiled SQL with the CTE prefix removed
+        Returns a ParsedUnitTestCtes with each fixture CTE's name, body, and
+        original model identifier, and the compiled SQL with only those fixture
+        CTEs removed to recover the main query (the model's own CTEs are kept).
         """
-        ctes = []
-        for cte in extra_ctes:
-            cte_sql = cte["sql"].strip()
-            # Format is: __dbt__cte__<name> as (\n<body>\n)
-            as_idx = cte_sql.index(" as (")
-            cte_name = cte_sql[:as_idx].strip()
-            body = cte_sql[as_idx + 5 : -1]  # skip " as (" and trailing ")"
-            original_identifier = cte_name.replace("__dbt__cte__", "")
-            ctes.append(
-                {
-                    "cte_name": cte_name,
-                    "body": body,
-                    "original_identifier": original_identifier,
-                }
-            )
-
-        # Strip the CTE prefix to get the main query
-        main_sql = compiled_sql
-        if ctes:
-            cte_sqls = [cte["sql"] for cte in extra_ctes]
-            cte_prefix = "with" + ", ".join(cte_sqls) + " "
-            main_sql = compiled_sql[len(cte_prefix) :]
-
-        return {"ctes": ctes, "main_sql": main_sql}
+        return parse_unit_test_ctes(extra_ctes, compiled_sql)
 
     @available
     def generate_schema_check_temp_name(self, identifier: str) -> str:
