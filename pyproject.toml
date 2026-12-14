@@ -164,3 +164,8 @@ showcontent = true
 directory = "trivial"
 name = ""
 showcontent = false
+
+# DRAFT: temporary pin to confluentinc/confluent-sql PR #345 (generic Cursor typing).
+# Remove, and bump the "confluent-sql" requirement above, once 0.11.x is released.
+[tool.uv.sources]
+confluent-sql = { git = "https://github.com/confluentinc/confluent-sql.git", rev = "fb0c8dc4486e2b678ee1629f35b5e6f7dc95b0e7" }

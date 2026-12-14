@@ -1,0 +1,1 @@
+Adopted the `confluent-sql` driver's improved type annotations (a generic `Cursor`, and `TableFormat`-typed table format helpers), removing two type-checking workarounds from the adapter. No behavior change.

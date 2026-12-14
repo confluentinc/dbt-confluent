@@ -113,6 +113,8 @@ class FakeDriver:
 class FakeCursor:
     """A snapshot cursor whose rows come from `run_sql`."""
 
+    statement = SimpleNamespace(is_append_only=True)
+
     def __init__(self, run_sql: Callable[[str], list[tuple[str, ...]]]):
         self._run_sql = run_sql
         self._rows: list[tuple[str, ...]] = []
