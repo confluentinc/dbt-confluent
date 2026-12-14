@@ -342,15 +342,17 @@ GIVEN_ARRAY_TYPE_ROOT = "ARRAY"
 SAYS_GIVEN_CANNOT_SUPPLY = "cannot be supplied"
 
 
-def given_array_schema_yml(given_row: str) -> str:
+def given_array_schema_yml(given_row: str, given_format: str = "dict") -> str:
+    """The unit test's schema.yml: `given_row` is a YAML row, or for `format: sql` the SQL."""
+    rows = f'rows: "{given_row}"' if given_format == "sql" else f"rows:\n          - {given_row}"
     return f"""
 unit_tests:
   - name: test_{GIVEN_ARRAY_MODEL}
     model: {GIVEN_ARRAY_MODEL}
     given:
       - input: ref('{GIVEN_ARRAY_INPUT}')
-        rows:
-          - {given_row}
+        format: {given_format}
+        {rows}
     expect:
       rows:
         - {{id: 1, doubled: 6}}
@@ -362,13 +364,14 @@ class _GivenArrayInputTest(ConfluentFixtures):
     model is a view that never names it. Subclasses set the `given` row."""
 
     GIVEN_ROW: str
+    GIVEN_FORMAT = "dict"
 
     @pytest.fixture(scope="class", autouse=True)
     def models(self) -> Iterator[dict[str, str]]:
         yield {
             f"{GIVEN_ARRAY_INPUT}.sql": GIVEN_ARRAY_INPUT_SQL,
             f"{GIVEN_ARRAY_MODEL}.sql": GIVEN_ARRAY_MODEL_SQL,
-            "schema.yml": given_array_schema_yml(self.GIVEN_ROW),
+            "schema.yml": given_array_schema_yml(self.GIVEN_ROW, self.GIVEN_FORMAT),
         }
 
     @pytest.fixture(scope="class", autouse=True)
@@ -394,4 +397,18 @@ class TestGivenRowsOmitUnsupportedColumn(_GivenArrayInputTest):
     GIVEN_ROW = "{id: 1, val: 3}"
 
     def test_passes_since_the_column_defaults_to_null(self, project: TestProjInfo) -> None:
+        run_dbt(["test", "--select", "test_type:unit"])
+
+
+class TestSqlFixtureSuppliesArrayColumn(_GivenArrayInputTest):
+    """A `format: sql` fixture can supply a constructed value with an explicit cast, which a YAML
+    row cannot, so it is not refused."""
+
+    GIVEN_FORMAT = "sql"
+    GIVEN_ROW = (
+        "select cast(1 as bigint) as id, cast(3 as bigint) as val, "
+        "cast(array[1, 2] as array<bigint>) as tags"
+    )
+
+    def test_passes_since_its_insert_is_valid(self, project: TestProjInfo) -> None:
         run_dbt(["test", "--select", "test_type:unit"])

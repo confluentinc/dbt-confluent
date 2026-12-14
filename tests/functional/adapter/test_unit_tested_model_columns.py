@@ -177,8 +177,8 @@ class TestNoReadFromDeployedCopy(_TestedModelColumnsTest):
         self.run_unit_tests()
 
 
-# The unit test materialization dry-runs `select * from <fixture temp table>` once per `given`
-# fixture whose rows supply a column, to reject values for unsupported types.
+# The unit test materialization dry-runs `select * from <fixture temp table>` only to explain a
+# `given` fixture whose INSERT Flink rejected, so a passing unit test makes no such dry run.
 FIXTURE_CHECK_PREFIX = "select * from"
 
 
@@ -186,8 +186,8 @@ def is_fixture_check(dry_run_sql: str) -> bool:
     return dry_run_sql.lstrip().lower().startswith(FIXTURE_CHECK_PREFIX)
 
 
-# TestOneDryRun's single `given` fixture supplies columns.
-FIXTURE_CHECK_DRY_RUNS = 1
+# TestOneDryRun's `given` fixture inserts fine, so it is never examined.
+FIXTURE_CHECK_DRY_RUNS = 0
 
 
 class TestOneDryRun(_TestedModelColumnsTest):
