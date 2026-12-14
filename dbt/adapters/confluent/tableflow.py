@@ -540,10 +540,7 @@ def translate_table_formats(formats: object) -> list[TableFormat]:
             "'tableflow.table_formats' is required and must be 'ICEBERG'/'DELTA' or a list of them."
         )
     try:
-        # confluent-sql-0.11-typing: drop this re-wrap once confluent-sql 0.11.x makes
-        # `normalize_table_formats` return `list[TableFormat]` instead of `list[str]`
-        # (see DRIVER_TYPING_ISSUES.md, issue 2).
-        return [TableFormat(f) for f in normalize_table_formats(raw)]
+        return normalize_table_formats(raw)
     except InterfaceError as e:
         raise CompilationError(f"'tableflow.table_formats' is invalid: {e}") from e
 
