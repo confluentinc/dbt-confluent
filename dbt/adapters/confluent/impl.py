@@ -32,6 +32,7 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
+from .column_types import castable_type
 from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
 from .function_artifacts_repo import FunctionArtifactsRepo
@@ -820,30 +821,33 @@ class ConfluentAdapter(SQLAdapter):
         return self._catalog_filter_table(table, used_schemas)
 
     @available
-    def get_tested_model_relation(self, tested_node_unique_id, database, schema):
-        """Resolve the tested model's relation from its unique_id.
+    def get_tested_model_columns(
+        self, main_sql: str, expect_columns: list[str]
+    ) -> list[ConfluentColumn]:
+        """The tested model's columns, from one snapshot dry run of the unit test's `main_sql`.
 
-        Unit tests run in a separate manifest where graph.nodes is empty,
-        so we can't look up nodes directly. Instead, we extract the model
-        identifier from the unique_id (format: model.<package>.<name>)
-        and find the relation in the adapter's cache. The prefix mirrors
-        confluent__generate_alias_name.
+        Run after the fixture temp tables exist, since `main_sql` reads them. Nothing about the
+        deployed model, its alias or its contract is consulted, so the model needn't be built.
+        Each column's `data_type` is a type `CAST` accepts (`column_types.castable_type`), and
+        every column is checked, whatever `expect_columns` names.
+
+        Raises:
+            UnsupportedColumnTypeError, NoDdlSpellingError: for a column whose type can't be
+                cast to.
+            DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
-        # unique_id format:
-        #   non-versioned: model.<package>.<name>
-        #   versioned:     model.<package>.<name>.v<version>
-        _, _, name, *v = tested_node_unique_id.split(".")
-        version = f"_{v[0]}" if v and v[0].startswith("v") else ""
-        prefix = self.config.credentials.name_prefix.replace("-", "_")
-        identifier = f"{prefix}{name}{version}"
-        relation = self.get_relation(database, schema, identifier)
-        if relation is None:
+        schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
+        if schema is None:
             raise DbtDatabaseError(
-                "Could not find relation for tested model with unique_id "
-                f"'{tested_node_unique_id}'. Looked for relation with identifier "
-                f"'{identifier}' in database '{database}', schema '{schema}'"
+                f"The dry run of the unit test's query reported no columns: {main_sql}"
             )
-        return relation
+        return [
+            cast(
+                ConfluentColumn,
+                ConfluentColumn.create(column.name, castable_type(column.name, column.type)),
+            )
+            for column in schema.columns
+        ]
 
     @available
     def parse_unit_test_ctes(

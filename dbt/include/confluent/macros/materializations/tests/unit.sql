@@ -6,12 +6,6 @@
   {%- set relations = [] -%}
   {%- set expected_rows = config.get('expected_rows') -%}
   {%- set expected_sql = config.get('expected_sql') -%}
-  {%- if (expected_rows | length) > 0 -%}
-    {%- set tested_expected_column_names = expected_rows[0].keys() -%}
-  {%- else -%}
-    {%- set tested_expected_column_names = get_columns_in_query(sql) -%}
-  {%- endif -%}
-
   {# Parse CTEs and extract main query in Python #}
   {%- set parsed = adapter.parse_unit_test_ctes(model['extra_ctes'], sql) -%}
   {%- set main_sql = parsed.main_sql -%}
@@ -51,11 +45,10 @@
     {%- endcall %}
   {%- endfor -%}
 
-  {# Get column metadata from the TESTED MODEL (not 'this', which is the unit test node) #}
-  {%- set tested_relation = adapter.get_tested_model_relation(
-      model['tested_node_unique_id'], this.database, this.schema
-  ) -%}
-  {%- set columns_in_relation = adapter.get_columns_in_relation(tested_relation) -%}
+  {# Column metadata of the TESTED MODEL, from a dry run of its query: the fixture temp tables
+     exist now, and the model itself needn't be built. #}
+  {%- set expect_columns = expected_rows[0].keys() | list if (expected_rows | length) > 0 else [] -%}
+  {%- set columns_in_relation = adapter.get_tested_model_columns(main_sql, expect_columns) -%}
   {%- set column_name_to_data_types = {} -%}
   {%- set column_name_to_quoted = {} -%}
   {%- for column in columns_in_relation -%}
@@ -64,7 +57,7 @@
   {%- endfor -%}
 
   {%- set expected_column_names_quoted = [] -%}
-  {%- for column_name in tested_expected_column_names -%}
+  {%- for column_name in (expect_columns or columns_in_relation | map(attribute='name')) -%}
     {%- do expected_column_names_quoted.append(column_name_to_quoted[column_name|lower]) -%}
   {%- endfor -%}
 
