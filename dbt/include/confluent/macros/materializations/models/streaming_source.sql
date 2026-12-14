@@ -32,36 +32,39 @@
   -- break any assumption made by the framework.
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
+  -- Every phase runs on the skip path too, so hooks fire whether or not the
+  -- model was rebuilt. Both pre phases come before decide_action, which drops
+  -- the existing relation on --full-refresh, so a pre-hook can still see what
+  -- is about to be replaced.
+  {{ run_hooks(pre_hooks, inside_transaction=True) }}
+
   -- TODO: Support altering table options without full refresh (ALTER TABLE ... SET).
   {# Recovery is not safe for streaming_source: the CREATE statement also
      attaches the connector, and Flink doesn't support re-attaching to an
      existing table. Pass recoverable=false so a dead connector statement
      surfaces as a SKIP (with a log line from decide_action) — user must
      run --full-refresh. Tracked as a follow-up to #32/#33. #}
-  {% if decide_action(existing_relation, has_select_query=false, recoverable=false) == 'skip' %}
+  {% set action = decide_action(existing_relation, has_select_query=false, recoverable=false) %}
+
+  {% if action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
     {% call noop_statement('main', 'SKIP') %}{% endcall %}
-    {{ ensure_tableflow_config(target_relation) }}
-    {{ run_hooks(post_hooks, inside_transaction=False) }}
-    {{ return({'relations': [target_relation]}) }}
+  {% else %}
+    -- Create the connector-backed table (long-running — gets primary name).
+    {% call statement('main', execution_mode="streaming_ddl",
+                      statement_name=get_statement_name()) -%}
+      CREATE TABLE {{ target_relation }}
+      ( {{ sql }})
+      {{ get_distributed_by_clause() }}
+      {{ render_with_options(with_options) }}
+    {%- endcall %}
   {% endif %}
-
-  -- See comment above about calling hooks
-  {{ run_hooks(pre_hooks, inside_transaction=True) }}
-
-  -- Create the connector-backed table (long-running — gets primary name).
-  {% call statement('main', execution_mode="streaming_ddl",
-                    statement_name=get_statement_name()) -%}
-    CREATE TABLE {{ target_relation }}
-    ( {{ sql }})
-    {{ get_distributed_by_clause() }}
-    {{ render_with_options(with_options) }}
-  {%- endcall %}
 
   {{ ensure_tableflow_config(target_relation) }}
 
-  -- See comment above about calling hooks
-  {% do persist_docs(target_relation, model) %}
+  {% if action != 'skip' %}
+    {% do persist_docs(target_relation, model) %}
+  {% endif %}
   {{ run_hooks(post_hooks, inside_transaction=True) }}
   {{ adapter.commit() }}
   {{ run_hooks(post_hooks, inside_transaction=False) }}

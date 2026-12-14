@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import re
 import time
 import uuid
 from collections.abc import Iterable
@@ -265,6 +266,11 @@ def _explain_connect_failure(e: Exception) -> FailedToConnectError | None:
     return None
 
 
+# A bare `commit` / `begin`, which dbt-core's `run_hooks` emits as SQL text (`commit;`) before the
+# hooks configured with `transaction: false`. Flink SQL has neither statement.
+_TRANSACTION_CONTROL_SQL = re.compile(r"\s*(?:commit|begin)\s*;?\s*", re.IGNORECASE)
+
+
 def _execute_query_with_retry(
     cursor: "confluent_sql.Cursor",
     sql: str,
@@ -483,8 +489,16 @@ class ConfluentConnectionManager(SQLConnectionManager):
         statement_properties: dict[str, str | int | bool] | None = None,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         """This is customized so we can pass execution_mode, hidden, statement_name,
-        compute_pool_id and statement_properties down the chain."""
+        compute_pool_id and statement_properties down the chain.
+
+        A bare `commit` / `begin` is not submitted: Flink has no transactions, so, like the no-op
+        `begin()` / `commit()`, they do nothing. That makes the `commit;` dbt-core's `run_hooks`
+        emits before `transaction: false` hooks harmless. It is checked before the query comment
+        is added, which would otherwise hide it."""
         from dbt_common.clients.agate_helper import empty_table
+
+        if _TRANSACTION_CONTROL_SQL.fullmatch(sql):
+            return AdapterResponse(_message="NOOP"), empty_table()
 
         sql = self._add_query_comment(sql)
         _, cursor = self.add_query(

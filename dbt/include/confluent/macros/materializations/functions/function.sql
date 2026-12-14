@@ -20,31 +20,30 @@
 
   {{ run_hooks(pre_hooks, inside_transaction=False) }}
 
+  -- `BEGIN` happens here. Every phase runs when nothing is submitted too, so
+  -- hooks fire whether or not the function was (re)created:
+  {{ run_hooks(pre_hooks, inside_transaction=True) }}
+
   {% if plan.action in ('unchanged', 'keep') %}
     {# Nothing to submit, but dbt's function runner reads the 'main' result. #}
     {% if plan.message %}{% do adapter.warn_function_change(plan.message) %}{% endif %}
     {% do store_result('main', response=adapter.noop_response('Function unchanged'), agate_table=none) %}
-    {{ run_hooks(post_hooks, inside_transaction=False) }}
-    {{ return({'relations': [target_relation]}) }}
+  {% else %}
+    {#- Confluent UDFs are immutable (no ALTER / CREATE OR REPLACE), so a change is a drop + create.
+       The adapter puts the old function back if the new one can't be created. -#}
+    {% if plan.action == 'replace' %}
+      {% do adapter.warn_function_change(plan.message) %}
+    {% endif %}
+    {%- set response = adapter.apply_function(
+          target_relation,
+          udf,
+          existing,
+          config.get('compute_pool_id'),
+          get_statement_name('-' ~ invocation_id),
+          get_statement_name('-drop-' ~ invocation_id),
+        ) if execute else adapter.noop_response('Function not applied') -%}
+    {% do store_result('main', response=response, agate_table=none) %}
   {% endif %}
-
-  -- `BEGIN` happens here:
-  {{ run_hooks(pre_hooks, inside_transaction=True) }}
-
-  {#- Confluent UDFs are immutable (no ALTER / CREATE OR REPLACE), so a change is a drop + create.
-     The adapter puts the old function back if the new one can't be created. -#}
-  {% if plan.action == 'replace' %}
-    {% do adapter.warn_function_change(plan.message) %}
-  {% endif %}
-  {%- set response = adapter.apply_function(
-        target_relation,
-        udf,
-        existing,
-        config.get('compute_pool_id'),
-        get_statement_name('-' ~ invocation_id),
-        get_statement_name('-drop-' ~ invocation_id),
-      ) if execute else adapter.noop_response('Function not applied') -%}
-  {% do store_result('main', response=response, agate_table=none) %}
 
   {{ run_hooks(post_hooks, inside_transaction=True) }}
   {{ adapter.commit() }}
