@@ -32,8 +32,12 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
-from .column_types import castable_type
-from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
+from .column_types import (
+    UnsupportedColumnTypeError,
+    castable_type,
+    reject_supplied_constructed_columns,
+)
+from .cte import ParsedUnitTestCtes, fixture_supplied_columns, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
@@ -821,6 +825,45 @@ class ConfluentAdapter(SQLAdapter):
         return self._catalog_filter_table(table, used_schemas)
 
     @available
+    def insert_fixture(self, fixture_relation: BaseRelation, insert_sql: str, body: str) -> None:
+        """Run a `given` fixture's INSERT (`insert_sql`, which loads `body` into
+        `fixture_relation`), and explain a failure caused by a value for a CONSTRUCTED-type column.
+
+        A fixture is only examined after Flink rejects its INSERT, so a valid fixture is never
+        refused, whatever its format: a `format: sql` fixture may supply an ARRAY value that a
+        YAML row cannot.
+
+        Raises:
+            UnsupportedColumnTypeError: naming the column and its type, when the INSERT failed
+                and `body` supplies a value for a constructed-type column.
+            DbtDatabaseError: the INSERT's own failure, when that does not explain it.
+        """
+        try:
+            self.execute(insert_sql, auto_begin=True)
+        except DbtDatabaseError as insert_error:
+            try:
+                self._reject_supplied_constructed_columns(fixture_relation, body)
+            except UnsupportedColumnTypeError as explanation:
+                raise explanation from insert_error
+            except DbtDatabaseError:
+                pass  # the diagnosis itself failed: the INSERT's error is the one to report
+            raise
+
+    def _reject_supplied_constructed_columns(
+        self, fixture_relation: BaseRelation, body: str
+    ) -> None:
+        """Raise UnsupportedColumnTypeError for a constructed-type column of `fixture_relation`
+        that some row of `body` supplies. Skips the dry run when no row supplies any column."""
+        supplied = fixture_supplied_columns(body)
+        if not supplied:
+            return
+        schema = self.connections.dry_run_schema(
+            f"select * from {fixture_relation}", execution_mode="snapshot"
+        )
+        if schema is not None:
+            reject_supplied_constructed_columns(schema.columns, supplied)
+
+    @available
     def get_tested_model_columns(
         self, main_sql: str, expect_columns: list[str]
     ) -> list[ConfluentColumn]:
@@ -828,12 +871,15 @@ class ConfluentAdapter(SQLAdapter):
 
         Run after the fixture temp tables exist, since `main_sql` reads them. Nothing about the
         deployed model, its alias or its contract is consulted, so the model needn't be built.
-        Each column's `data_type` is a type `CAST` accepts (`column_types.castable_type`), and
-        every column is checked, whatever `expect_columns` names.
+        Only a column named in `expect_columns` (matched case-insensitively) is strict: its
+        `data_type` is a type `CAST` accepts (`column_types.castable_type`). Any other column is
+        display-only: its `data_type` is `display_type`'s label, not a CAST target, and its type
+        isn't checked, so the unit test macro must only cast `expect_columns`. With empty
+        `expect_columns` no column is strict and nothing is cast.
 
         Raises:
-            UnsupportedColumnTypeError, NoDdlSpellingError: for a column whose type can't be
-                cast to.
+            UnsupportedColumnTypeError, NoDdlSpellingError: for an `expect_columns` column whose
+                type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
         schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
@@ -841,10 +887,16 @@ class ConfluentAdapter(SQLAdapter):
             raise DbtDatabaseError(
                 f"The dry run of the unit test's query reported no columns: {main_sql}"
             )
+        strict = {name.lower() for name in expect_columns}
         return [
             cast(
                 ConfluentColumn,
-                ConfluentColumn.create(column.name, castable_type(column.name, column.type)),
+                ConfluentColumn.create(
+                    column.name,
+                    castable_type(column.name, column.type)
+                    if column.name.lower() in strict
+                    else display_type(column.type),
+                ),
             )
             for column in schema.columns
         ]
