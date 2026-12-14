@@ -41,7 +41,7 @@
     {%- endcall %}
 
     {% call statement('insert_' ~ loop.index) -%}
-      INSERT INTO {{ temp_relation }} {{ cte.body }}
+      {{ insert_unit_test_fixture(temp_relation, cte.body) }}
     {%- endcall %}
   {%- endfor -%}
 
