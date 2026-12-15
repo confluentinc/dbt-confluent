@@ -340,6 +340,8 @@ GIVEN_ARRAY_COLUMN = "tags"
 GIVEN_ARRAY_TYPE_ROOT = "ARRAY"
 # The fragment saying a `given` row cannot supply the value.
 SAYS_GIVEN_CANNOT_SUPPLY = "cannot be supplied"
+# The prefix the adapter's exception_handler puts on a confluent_sql (driver) error.
+SAYS_DRIVER_ERROR = "confluent_sql error"
 
 
 def given_array_schema_yml(given_row: str, given_format: str = "dict") -> str:
@@ -446,4 +448,7 @@ class TestSqlFixtureFailureIsFlinksOwn(_GivenArrayInputTest):
     def test_fails_with_flinks_error(self, project: TestProjInfo) -> None:
         (result,) = run_dbt(["test", "--select", "test_type:unit"], expect_pass=False)
 
+        # An error, not a row mismatch (a "fail"), and the driver's, not our refusal.
+        assert result.status.name == "Error", result.message
+        assert SAYS_DRIVER_ERROR in result.message, result.message
         assert SAYS_GIVEN_CANNOT_SUPPLY not in result.message
