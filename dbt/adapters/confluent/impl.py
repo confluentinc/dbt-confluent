@@ -839,9 +839,8 @@ class ConfluentAdapter(SQLAdapter):
         supplied = {column for row in rows for column, value in row.items() if value is not None}
         if not supplied:
             return
-        schema = self.connections.dry_run_schema(
-            f"select * from {input_relation}", execution_mode="snapshot"
-        )
+        # The profile's mode, like the INSERT that loads the fixture.
+        schema = self.connections.dry_run_schema(f"select * from {input_relation}")
         if schema is not None:
             reject_supplied_constructed_columns(schema.columns, supplied)
 
@@ -849,7 +848,7 @@ class ConfluentAdapter(SQLAdapter):
     def get_tested_model_columns(
         self, main_sql: str, expect_columns: list[str]
     ) -> list[ConfluentColumn]:
-        """The tested model's columns, from one snapshot dry run of the unit test's `main_sql`.
+        """The tested model's columns, from one dry run of the unit test's `main_sql`.
 
         Run after the fixture temp tables exist, since `main_sql` reads them. Nothing about the
         deployed model, its alias or its contract is consulted, so the model needn't be built.
@@ -864,7 +863,9 @@ class ConfluentAdapter(SQLAdapter):
                 `expect_columns` column whose type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
-        schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
+        # The profile's mode, the one unit.sql runs `main_sql` in: a model that only works in
+        # streaming mode (a UDF call, for example) can't be planned as a snapshot.
+        schema = self.connections.dry_run_schema(main_sql)
         if schema is None:
             raise DbtDatabaseError(
                 f"The dry run of the unit test's query reported no columns: {main_sql}"
