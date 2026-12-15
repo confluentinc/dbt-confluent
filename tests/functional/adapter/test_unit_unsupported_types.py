@@ -343,8 +343,14 @@ SAYS_GIVEN_CANNOT_SUPPLY = "cannot be supplied"
 
 
 def given_array_schema_yml(given_row: str, given_format: str = "dict") -> str:
-    """The unit test's schema.yml: `given_row` is a YAML row, or for `format: sql` the SQL."""
-    rows = f'rows: "{given_row}"' if given_format == "sql" else f"rows:\n          - {given_row}"
+    """The unit test's schema.yml: `given_row` is a YAML row, for `format: sql` the SQL, or for
+    `format: csv` the header and data lines separated by `\\n`."""
+    if given_format == "sql":
+        rows = f'rows: "{given_row}"'
+    elif given_format == "csv":
+        rows = "rows: |\n" + "".join(f"          {line}\n" for line in given_row.split("\n"))
+    else:
+        rows = f"rows:\n          - {given_row}"
     return f"""
 unit_tests:
   - name: test_{GIVEN_ARRAY_MODEL}
@@ -393,6 +399,19 @@ class TestGivenRowSuppliesUnsupportedColumn(_GivenArrayInputTest):
         assert SUGGESTS_CONTRACT not in message.lower()
 
 
+class TestCsvGivenRowSuppliesUnsupportedColumn(_GivenArrayInputTest):
+    GIVEN_FORMAT = "csv"
+    GIVEN_ROW = f"id,val,{GIVEN_ARRAY_COLUMN}\n1,3,x"
+
+    def test_fails_naming_the_column_not_a_parser_error(self, project: TestProjInfo) -> None:
+        (result,) = run_dbt(["test", "--select", "test_type:unit"], expect_pass=False)
+
+        message = result.message
+        assert f"'{GIVEN_ARRAY_COLUMN}'" in message
+        assert GIVEN_ARRAY_TYPE_ROOT in message
+        assert SAYS_GIVEN_CANNOT_SUPPLY in message
+
+
 class TestGivenRowsOmitUnsupportedColumn(_GivenArrayInputTest):
     GIVEN_ROW = "{id: 1, val: 3}"
 
@@ -412,3 +431,19 @@ class TestSqlFixtureSuppliesArrayColumn(_GivenArrayInputTest):
 
     def test_passes_since_its_insert_is_valid(self, project: TestProjInfo) -> None:
         run_dbt(["test", "--select", "test_type:unit"])
+
+
+class TestSqlFixtureFailureIsFlinksOwn(_GivenArrayInputTest):
+    """A `format: sql` fixture is never checked: when its own SQL is wrong, even about the
+    constructed column, Flink's error is the one reported."""
+
+    GIVEN_FORMAT = "sql"
+    GIVEN_ROW = (
+        "select cast(1 as bigint) as id, cast(3 as bigint) as val, "
+        "cast('x' as array<bigint>) as tags"
+    )
+
+    def test_fails_with_flinks_error(self, project: TestProjInfo) -> None:
+        (result,) = run_dbt(["test", "--select", "test_type:unit"], expect_pass=False)
+
+        assert SAYS_GIVEN_CANNOT_SUPPLY not in result.message
