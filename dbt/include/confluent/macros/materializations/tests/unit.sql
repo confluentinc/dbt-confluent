@@ -40,8 +40,11 @@
       CREATE TABLE {{ temp_relation }} LIKE {{ original_relation }} ( EXCLUDING OPTIONS )
     {%- endcall %}
 
-    {# A failed INSERT is explained (a value for an ARRAY/MAP/... column) by the adapter. #}
-    {%- do adapter.insert_fixture(temp_relation, insert_unit_test_fixture(temp_relation, cte.body), cte.body) -%}
+    {# A YAML/CSV fixture's rows were already checked when dbt-core rendered its body
+       (confluent__validate_fixture_rows); a `format: sql` fixture's errors are Flink's own. #}
+    {% call statement('insert_' ~ loop.index) -%}
+      {{ insert_unit_test_fixture(temp_relation, cte.body) }}
+    {%- endcall %}
   {%- endfor -%}
 
   {# Column metadata of the TESTED MODEL, from a dry run of its query: the fixture temp tables
