@@ -1,1 +1,1 @@
-Unit tests no longer need the tested model to be built: its columns now come from a dry run of the unit test's own query, never from the deployed table. Unit tests of aliased models work too.
+Unit tests no longer need the tested model to be built: its columns now come from a dry run of the unit test's own query, never from the deployed table. The dry run uses the profile's execution mode, as the query itself does, so a model that only works in streaming mode, such as one calling a UDF, can still be unit tested. Unit tests of aliased models work too.
