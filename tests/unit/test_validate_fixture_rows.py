@@ -54,9 +54,8 @@ def test_a_row_supplying_a_constructed_column_is_refused_naming_it(
     with pytest.raises(UnsupportedColumnTypeError, match=f"'{ARRAY_COLUMN}'.*ARRAY"):
         adapter.validate_fixture_rows(INPUT, rows)
 
-    adapter.connections.dry_run_schema.assert_called_once_with(
-        f"select * from {INPUT}", execution_mode="snapshot"
-    )
+    # No execution_mode: the profile's, as for the INSERT that loads the fixture.
+    adapter.connections.dry_run_schema.assert_called_once_with(f"select * from {INPUT}")
 
 
 @pytest.mark.parametrize(
