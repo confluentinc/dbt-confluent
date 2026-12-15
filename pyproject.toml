@@ -33,7 +33,7 @@ dependencies = [
   "dbt-common>=1.37.5,<1.40",
   "dbt-adapters~=1.24.5",
   "agate>=1.7.0,<1.10",
-  "confluent-sql~=0.10.0",
+  "confluent-sql~=0.11.0rc0",
   "sqlparse>=0.5.0",
 ]
 
@@ -165,3 +165,8 @@ showcontent = true
 directory = "trivial"
 name = ""
 showcontent = false
+
+# DRAFT: temporary pin to confluentinc/confluent-sql main at the merge of PR #345 (generic Cursor typing).
+# Remove, and bump the "confluent-sql" requirement above, once 0.11.x is released.
+[tool.uv.sources]
+confluent-sql = { git = "https://github.com/confluentinc/confluent-sql.git", rev = "55c968437f7598d284b2bb50675fcaea906284ba" }

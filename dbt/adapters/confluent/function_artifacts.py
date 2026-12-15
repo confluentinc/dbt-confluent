@@ -24,9 +24,15 @@ import re
 import shlex
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import NamedTuple, NewType, cast
+from typing import NamedTuple, NewType
 
-from confluent_sql import ArtifactContentFormat, ArtifactRuntimeLanguage, Connection, FlinkArtifact
+from confluent_sql import (
+    ArtifactContentFormat,
+    ArtifactRuntimeLanguage,
+    Connection,
+    FlinkArtifact,
+    is_append_only,
+)
 from dbt_common.exceptions import CompilationError
 
 from dbt.adapters.events.logging import AdapterLogger
@@ -534,11 +540,10 @@ class ArtifactSweeper:
                 f"FROM `{self._database}`.`INFORMATION_SCHEMA`.`ROUTINES` "
                 "WHERE EXTERNAL_ARTIFACTS IS NOT NULL"
             )
-            # confluent-sql-0.11-typing: revisit this cast once confluent-sql 0.11.x makes
-            # `Cursor` generic over its row type (see DRIVER_TYPING_ISSUES.md, issue 1). A
-            # default (non-dict, snapshot) cursor yields plain tuples of the three selected
-            # columns; the driver's `ResultRow` union is wider than what this query can return.
-            rows = cast("list[tuple[str, str, str]]", cursor.fetchall())
+            # An INFORMATION_SCHEMA read is bounded and append-only: plain 3-column rows.
+            if not is_append_only(cursor):
+                raise TypeError("ROUTINES query unexpectedly returned changelog rows")
+            rows = cursor.fetchall()
         finally:
             cursor.close()
         users: dict[str, list[str]] = {}
