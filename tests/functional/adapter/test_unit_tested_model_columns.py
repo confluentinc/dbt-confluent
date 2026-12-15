@@ -186,8 +186,9 @@ def is_fixture_check(dry_run_sql: str) -> bool:
     return dry_run_sql.lstrip().lower().startswith(FIXTURE_CHECK_PREFIX)
 
 
-# TestOneDryRun's `given` fixture inserts fine, so it is never examined.
-FIXTURE_CHECK_DRY_RUNS = 0
+# TestOneDryRun's one `given` input supplies values, so validate_fixture_rows checks it with one
+# dry run before its INSERT.
+FIXTURE_CHECK_DRY_RUNS = 1
 
 
 class TestOneDryRun(_TestedModelColumnsTest):
