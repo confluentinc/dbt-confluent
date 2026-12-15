@@ -1,14 +1,17 @@
-"""Every Flink type root is accounted for: classified by `column_types`, and covered by the unit
+r"""Every Flink type root is accounted for: classified by `column_types`, and covered by the unit
 tests and, where a query can produce it, the functional tests.
 
 `flink_type_roots.json` lists every `LogicalTypeRoot` constant in Apache Flink's source, at the
-release tag in its `source` field. A root Flink adds fails these tests until someone classifies it
-or lists it under `CANNOT_REACH_A_RESULT_SCHEMA`. To regenerate it, or to check a newer release by
-changing the tag, run from the repository root:
+release tag in its `source` field. That tag stands in for Confluent's build of Flink, which can
+carry roots backported from a newer upstream release than its own base version (its 2.0-based
+build has 2.1's VARIANT), so pin the newest release whose roots Confluent's runtime has picked up.
+A root Flink adds fails these tests until someone classifies it or lists it under
+`CANNOT_REACH_A_RESULT_SCHEMA`. To regenerate it, or to check a newer release by changing the tag,
+run from the repository root:
 
     SRC=https://raw.githubusercontent.com/apache/flink/release-2.1.0/flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/LogicalTypeRoot.java
-    curl -fsSL "$SRC" | grep -oE '^    [A-Z_]+\\(' | tr -d ' (' \\
-      | jq -nR --arg source "$SRC" '{source: $source, roots: ([inputs] | sort)}' \\
+    curl -fsSL "$SRC" | grep -oE '^    [A-Z_]+\(' | tr -d ' (' \
+      | jq -nR --arg source "$SRC" '{source: $source, roots: ([inputs] | sort)}' \
       > tests/unit/flink_type_roots.json
 """
 
