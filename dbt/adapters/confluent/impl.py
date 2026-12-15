@@ -834,7 +834,7 @@ class ConfluentAdapter(SQLAdapter):
         is made.
 
         Raises:
-            UnsupportedColumnTypeError, UnknownColumnTypeError: naming the column and its type.
+            UnsupportedColumnTypeError: naming the column and its type.
         """
         supplied = {column for row in rows for column, value in row.items() if value is not None}
         if not supplied:
