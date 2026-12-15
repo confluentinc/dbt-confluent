@@ -1,9 +1,15 @@
 """Every Flink type root is accounted for: classified by `column_types`, and covered by the unit
 tests and, where a query can produce it, the functional tests.
 
-`flink_type_roots.json` lists every `LogicalTypeRoot` in Confluent's build of Flink. Regenerate it
-with `tools/LogicalTypeRoots.java` (its header says how). A root Flink adds fails these tests until
-someone classifies it or lists it under `CANNOT_REACH_A_RESULT_SCHEMA`.
+`flink_type_roots.json` lists every `LogicalTypeRoot` constant in Apache Flink's source, at the
+release tag in its `source` field. A root Flink adds fails these tests until someone classifies it
+or lists it under `CANNOT_REACH_A_RESULT_SCHEMA`. To regenerate it, or to check a newer release by
+changing the tag, run from the repository root:
+
+    SRC=https://raw.githubusercontent.com/apache/flink/release-2.1.0/flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/LogicalTypeRoot.java
+    curl -fsSL "$SRC" | grep -oE '^    [A-Z_]+\\(' | tr -d ' (' \\
+      | jq -nR --arg source "$SRC" '{source: $source, roots: ([inputs] | sort)}' \\
+      > tests/unit/flink_type_roots.json
 """
 
 import json

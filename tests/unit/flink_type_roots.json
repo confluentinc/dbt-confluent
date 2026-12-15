@@ -1,5 +1,5 @@
 {
-  "artifact": "org.apache.flink:flink-table-common:2.0-2975-0",
+  "source": "https://raw.githubusercontent.com/apache/flink/release-2.1.0/flink-table/flink-table-common/src/main/java/org/apache/flink/table/types/logical/LogicalTypeRoot.java",
   "roots": [
     "ARRAY",
     "BIGINT",
