@@ -157,13 +157,13 @@ def reject_supplied_constructed_columns(
     columns: Iterable[Column], supplied: Iterable[str]
 ) -> None:
     """Raise UnsupportedColumnTypeError for a CONSTRUCTED column in `columns` that a `given` row
-    supplies (`supplied`, matched case-insensitively): no YAML value can be cast into it."""
+    supplies (`supplied`, matched case-insensitively): no YAML value can be cast into it.
+
+    Only a known constructed root is refused. An unknown root passes: dbt-core casts the value to
+    the type Flink's catalog reports, so Flink decides whether that cast works."""
     supplied_lower = {name.lower() for name in supplied}
     for column in columns:
-        if (
-            column.name.lower() in supplied_lower
-            and _classify_column(column.name, column.type) is TypeClass.CONSTRUCTED
-        ):
+        if column.name.lower() in supplied_lower and column.type.type in _CONSTRUCTED:
             raise UnsupportedColumnTypeError(
                 f"Column '{column.name}' has type {column.type.type}, so a value cannot be "
                 f"supplied for it in a `given` row. Please omit '{column.name}' from the row."

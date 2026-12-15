@@ -397,14 +397,9 @@ def test_unknown_type_error_is_a_compilation_error_distinct_from_the_other_two()
     assert not issubclass(UnknownColumnTypeError, NoDdlSpellingError)
 
 
-def test_a_given_row_supplying_a_column_of_an_unknown_type_root_names_it() -> None:
+def test_a_given_row_supplying_a_column_of_an_unknown_type_root_is_not_refused() -> None:
+    """dbt-core casts a `given` value to the type Flink's catalog reports, not to a spelling of
+    ours, so whether an unknown root takes the value is Flink's call."""
     column = Column(name=COLUMN, type=Case(UNKNOWN_ROOT).column_type())
 
-    with pytest.raises(UnknownColumnTypeError, match=f"{COLUMN}.*{UNKNOWN_ROOT}"):
-        reject_supplied_constructed_columns([column], [COLUMN])
-
-
-def test_a_given_row_not_supplying_a_column_of_an_unknown_type_root_is_fine() -> None:
-    column = Column(name=COLUMN, type=Case(UNKNOWN_ROOT).column_type())
-
-    reject_supplied_constructed_columns([column], [])
+    reject_supplied_constructed_columns([column], [COLUMN])
