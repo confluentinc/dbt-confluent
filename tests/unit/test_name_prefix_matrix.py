@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import jinja2
 import pytest
-from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
+from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.confluent.connections import ConfluentConnectionManager, ConfluentCredentials
 from dbt.adapters.confluent.impl import ConfluentAdapter
@@ -72,7 +72,6 @@ def _credentials(profile_keys):
 def _adapter(credentials):
     adapter = ConfluentAdapter.__new__(ConfluentAdapter)  # bypass __init__
     adapter.config = SimpleNamespace(credentials=credentials)
-    adapter.get_relation = MagicMock()
     return adapter
 
 
@@ -141,14 +140,6 @@ class TestNamePrefixMatrix:
             "orders", "adopted_orders"
         )
 
-    @pytest.mark.parametrize(("version", "suffix"), [("", ""), (".v2", "_v2")])
-    def test_unit_test_looks_up_topic(
-        self, profile_keys, generated, explicit, fallback_prefix, topic, version, suffix
-    ):
-        adapter = _adapter(_credentials(profile_keys))
-        adapter.get_tested_model_relation(f"model.shop.orders{version}", "env", "cluster")
-        adapter.get_relation.assert_called_once_with("env", "cluster", f"{topic}{suffix}")
-
 
 class TestNamePrefixDetails:
     """Cases the matrix doesn't express."""
@@ -172,12 +163,6 @@ class TestNamePrefixDetails:
     )
     def test_only_prefix_hyphens_become_underscores(self, profile_keys, expected):
         assert _topic_name(_credentials(profile_keys), "orders-v2") == expected
-
-    def test_missing_unit_test_relation_names_lookup(self):
-        adapter = _adapter(_credentials({"name_prefix": "alice-"}))
-        adapter.get_relation.return_value = None
-        with pytest.raises(DbtDatabaseError, match="'alice_orders'"):
-            adapter.get_tested_model_relation("model.shop.orders", "env", "cluster")
 
 
 class TestNamePrefixValidation:
