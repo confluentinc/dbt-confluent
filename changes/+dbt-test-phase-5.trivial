@@ -1,0 +1,1 @@
+Trivial: added end-to-end test coverage for every scalar type a unit test can use, and a scalar-only DDL type function (`get_ddl_type`) with a live DDL round-trip test; no behaviour change.

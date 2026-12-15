@@ -33,6 +33,7 @@ from dbt.adapters.sql import SQLAdapter
 from . import function_artifacts, functions, tableflow
 from .catalog import query_catalog_rows
 from .column_types import (
+    UnknownColumnTypeError,
     UnsupportedColumnTypeError,
     castable_type,
     reject_supplied_constructed_columns,
@@ -834,8 +835,8 @@ class ConfluentAdapter(SQLAdapter):
         YAML row cannot.
 
         Raises:
-            UnsupportedColumnTypeError: naming the column and its type, when the INSERT failed
-                and `body` supplies a value for a constructed-type column.
+            UnsupportedColumnTypeError, UnknownColumnTypeError: naming the column and its
+                type, when the INSERT failed and `body` supplies a value for a column of that type.
             DbtDatabaseError: the INSERT's own failure, when that does not explain it.
         """
         try:
@@ -843,7 +844,7 @@ class ConfluentAdapter(SQLAdapter):
         except DbtDatabaseError as insert_error:
             try:
                 self._reject_supplied_constructed_columns(fixture_relation, body)
-            except UnsupportedColumnTypeError as explanation:
+            except (UnsupportedColumnTypeError, UnknownColumnTypeError) as explanation:
                 raise explanation from insert_error
             except DbtDatabaseError:
                 pass  # the diagnosis itself failed: the INSERT's error is the one to report
@@ -852,8 +853,9 @@ class ConfluentAdapter(SQLAdapter):
     def _reject_supplied_constructed_columns(
         self, fixture_relation: BaseRelation, body: str
     ) -> None:
-        """Raise UnsupportedColumnTypeError for a constructed-type column of `fixture_relation`
-        that some row of `body` supplies. Skips the dry run when no row supplies any column."""
+        """Raise UnsupportedColumnTypeError (or UnknownColumnTypeError) for a constructed-type
+        column of `fixture_relation` that some row of `body` supplies. Skips the dry run when no row
+        supplies any column."""
         supplied = fixture_supplied_columns(body)
         if not supplied:
             return
@@ -878,8 +880,8 @@ class ConfluentAdapter(SQLAdapter):
         `expect_columns` no column is strict and nothing is cast.
 
         Raises:
-            UnsupportedColumnTypeError, NoDdlSpellingError: for an `expect_columns` column whose
-                type can't be cast to.
+            UnsupportedColumnTypeError, NoDdlSpellingError, UnknownColumnTypeError: for an
+                `expect_columns` column whose type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
         schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
