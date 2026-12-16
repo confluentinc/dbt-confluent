@@ -16,6 +16,7 @@ Features:
 - `distributed_by` config to control Kafka partitioning via the `DISTRIBUTED BY HASH(...) INTO N BUCKETS` clause
 - Schema drift detection on re-runs (columns, WITH options, `distributed_by`) — surfaces every violation in one error
 - Adopt existing tables and statements deployed outside dbt via the `alias` and `statement_name` configs
+- `lightning_table` config to enable a [lightning table](MATERIALIZATIONS.md#lightning-tables) (Confluent's low-latency lookups) on a model's backing Kafka topic
 - `tableflow` config to materialize a model's backing Kafka topic as an Iceberg/Delta table via [Tableflow](https://www.confluent.io/product/tableflow/)
 
 See [Materializations](MATERIALIZATIONS.md) for the full list and details.
@@ -59,7 +60,7 @@ You have several options for configuring your credentials:
 - **Use OAuth (interactive Confluent Cloud sign-in, no API key)**
   - Sets `auth: oauth` in your profile to use OAuth login (the default is `auth: api_key`).
   - Omit `global_api_key`/`global_api_secret`/`flink_api_key`/`flink_api_secret` when using `auth: oauth`.
-  - Works against every route used by this adapter, including Tableflow and artifacts.
+  - Works against every route used by this adapter, including Tableflow, lightning tables and artifacts.
 - **Use a Global API key**
   - Uses a single API key & secret pair that works against every Confluent Cloud route used by this adapter.
   - This is the simplest configuration for non-interactive use.
@@ -67,7 +68,7 @@ You have several options for configuring your credentials:
 - **Use a Flink-region API key**
   - Flink-region API keys allow non-interactive use similar to global API keys, but are more restricted in scope.
   - Some routes used by the adapter will not work with a Flink-region API key.
-    - E.g. [Tableflow](MATERIALIZATIONS.md#tableflow) needs OAuth, a global API key, or the scoped Tableflow key below.
+    - E.g. [Tableflow](MATERIALIZATIONS.md#tableflow) needs OAuth, a global API key, or the scoped Tableflow key below, and [lightning tables](MATERIALIZATIONS.md#lightning-tables) need OAuth, a global API key, or the scoped Cloud key.
     - See [Fine-grained credentials](#fine-grained-credentials) below.
 
 `dbt init` will prompt you for a choice and ensure your profile is configured correctly.
@@ -95,7 +96,7 @@ Your profile's `dbname` names the Kafka cluster. (It is an alias for dbt's `sche
 - If several Kafka clusters in your environment share the `dbname`, set `database_kafka_cluster_id` to the `lkc-...` id of the one you mean.
 - **Private networking** can't be inferred. Keep setting `endpoint`.
 
-With a Flink-region API key, or the scoped keys alone, nothing can be inferred: `organization_id`, and either `cloud_provider` and `cloud_region` or an `endpoint`, are required, and `dbt debug` and every command say so when the profile loads.
+A Cloud resource management key (`cloud_api_key` & `cloud_api_secret`) can infer all of the above, just as OAuth or a Global key can. With a Flink-region API key alone, or a Flink-region key plus a Tableflow key, nothing can be inferred: `organization_id`, and either `cloud_provider` and `cloud_region` or an `endpoint`, are required, and `dbt debug` and every command say so when the profile loads.
 
 ### Fine-grained credentials
 
@@ -107,7 +108,9 @@ you will need to provide additional credentials to use some of the more advanced
 
 - **Tableflow**
   - Requires `tableflow_api_key` & `tableflow_api_secret` (created with `confluent api-key create --resource tableflow`).
-  - You must also set `database_kafka_cluster_id` to the `lkc-...` id of the Kafka cluster behind your profile's `schema` (or `dbname`), since Tableflow needs it and a scoped key can't look it up.
+  - Tableflow also needs the Kafka cluster id behind your profile's `schema` (or `dbname`), and a Tableflow key can't look it up. Either set `database_kafka_cluster_id` to its `lkc-...` id, or also set a Cloud key (below), which looks the cluster up by name.
+- **Lightning tables**
+  - Requires `cloud_api_key` & `cloud_api_secret` (created with `confluent api-key create --resource cloud`). No cluster id is needed: the Cloud key looks the cluster up.
 - **UDFs**
   - Requires `cloud_api_key` & `cloud_api_secret` (created with `confluent api-key create --resource cloud`) to interact with the artifacts APIs.
 

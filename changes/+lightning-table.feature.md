@@ -1,0 +1,1 @@
+New `lightning_table` config enables a lightning table on a model's backing Kafka topic: `lightning_table=true` (using the model's `description`) or `lightning_table={'description': '...'}`. It is validated before any DDL, reconciled on every run, and disabled before a `--full-refresh` drop. See [MATERIALIZATIONS.md#lightning-tables](MATERIALIZATIONS.md#lightning-tables).

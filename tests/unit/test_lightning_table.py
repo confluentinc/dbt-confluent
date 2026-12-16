@@ -1,0 +1,300 @@
+"""Unit tests for `lightning_table`: config validation, reconcile against the (mocked) RTCE API,
+and `ConfluentAdapter.disable_lightning_table_if_enabled`. Mirrors `test_tableflow.py`."""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from confluent_sql import RtcePhase, RtceTopic
+from confluent_sql.exceptions import (
+    OperationalError,
+    ProgrammingError,
+    RtceTopicAlreadyExistsError,
+    RtceTopicNotFoundError,
+)
+from dbt_common.exceptions import CompilationError, DbtDatabaseError
+
+from dbt.adapters.confluent import control_plane, lightning_table
+from dbt.adapters.confluent.impl import ConfluentAdapter
+from dbt.adapters.confluent.lightning_table import LightningTableDesiredState as Desired
+from tests.unit._helpers import relation as make_relation
+
+NOT_FOUND = RtceTopicNotFoundError("not enabled", table_name="my_table")
+EXISTS = RtceTopicAlreadyExistsError("exists", table_name="my_table")
+NO_KEY = ProgrammingError(
+    "Lightning tables require a global API key or a cloud_api_key/cloud_api_secret pair; "
+    "neither was supplied to connect()."
+)
+NO_CLOUD = ProgrammingError(
+    "Lightning tables are scoped to a cloud and region, which can't be determined from this "
+    "connection's endpoint."
+)
+
+
+def make_rtce_topic(description="a table", phase="ACTIVE", error_message=None) -> RtceTopic:
+    status: dict = {"phase": phase}
+    if error_message:
+        status["error_message"] = error_message
+        status["resolution"] = "Fix it."
+    return RtceTopic.from_response(
+        {
+            "spec": {"topic_name": "my_table", "description": description},
+            "status": status,
+        }
+    )
+
+
+@pytest.fixture
+def api():
+    return MagicMock()
+
+
+@pytest.fixture
+def handle(api):
+    handle = MagicMock()
+    handle.get_rtce_api.return_value = api
+    api.get.side_effect = NOT_FOUND  # default: not enabled yet
+    return handle
+
+
+@pytest.fixture
+def rel():
+    return make_relation("my_table")
+
+
+@pytest.fixture
+def logger(monkeypatch):
+    mock = MagicMock()
+    monkeypatch.setattr("dbt.adapters.confluent.lightning_table.logger", mock)
+    monkeypatch.setattr("dbt.adapters.confluent.control_plane.logger", mock)
+    return mock
+
+
+class TestFromSpec:
+    @pytest.mark.parametrize(
+        ("config", "model_description", "expected"),
+        [
+            (True, "model desc", "model desc"),
+            ({}, "model desc", "model desc"),
+            ({"description": "explicit"}, "model desc", "explicit"),
+            ({"description": "explicit"}, None, "explicit"),
+            ({"description": None}, "model desc", "model desc"),
+            (True, "  padded  ", "  padded  "),  # sent unstripped
+            (True, "x" * 2048, "x" * 2048),
+        ],
+    )
+    def test_resolves_description(self, config, model_description, expected):
+        assert Desired.from_spec(config, model_description).description == expected
+
+    @pytest.mark.parametrize(
+        ("config", "model_description", "match"),
+        [
+            ("yes", "d", "true or a mapping"),
+            (["description"], "d", "true or a mapping"),
+            (1, "d", "true or a mapping"),
+            ({"descripton": "typo"}, "d", "unknown key.*descripton.*Allowed keys: description"),
+            (True, None, "non-blank description"),
+            (True, "", "non-blank description"),
+            (True, "  \n", "non-blank description"),
+            ({"description": "  "}, "model desc", "non-blank description"),
+            ({"description": 5}, "d", "non-blank description"),
+            (True, "x" * 2049, "2049 characters.*at most 2048"),
+        ],
+    )
+    def test_rejects(self, config, model_description, match):
+        with pytest.raises(CompilationError, match=match):
+            Desired.from_spec(config, model_description)
+
+
+class TestValidateName:
+    @pytest.mark.parametrize("name", ["orders", "Orders_2", "a"])
+    def test_ok(self, name):
+        lightning_table.validate_lightning_table_name(name)
+
+    @pytest.mark.parametrize("name", ["1orders", "my-orders", "my.orders", "orders\n", "_x", ""])
+    def test_rejected(self, name):
+        with pytest.raises(CompilationError, match="alias"):
+            lightning_table.validate_lightning_table_name(name)
+
+    def test_none_rejected(self):
+        with pytest.raises(CompilationError, match="identifier"):
+            lightning_table.validate_lightning_table_name(None)
+
+
+class TestReconcile:
+    @pytest.mark.parametrize("config", [None, False, {}])
+    def test_falsy_config_makes_no_api_calls(self, handle, rel, config):
+        lightning_table.reconcile_lightning_table_config(handle, rel, config, "d")
+        handle.get_rtce_api.assert_not_called()
+
+    def test_absent_enables_with_description(self, handle, api, rel, logger):
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "model desc")
+        api.enable.assert_called_once_with("my_table", description="model desc")
+        api.update.assert_not_called()
+        assert "few minutes" in logger.info.call_args.args[0]
+
+    def test_changed_description_updates(self, handle, api, rel):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic("old")
+        lightning_table.reconcile_lightning_table_config(
+            handle, rel, {"description": "new"}, "model desc"
+        )
+        api.update.assert_called_once_with("my_table", description="new")
+        api.enable.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("phase", "warns"),
+        [("ACTIVE", False), ("PENDING", False), ("FAILED", True), ("DEGRADED", True)],
+    )
+    def test_same_description_never_updates_and_warns_when_unhealthy(
+        self, handle, api, rel, logger, phase, warns
+    ):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic("same", phase=phase, error_message="boom")
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "same")
+        api.update.assert_not_called()
+        api.enable.assert_not_called()
+        assert logger.warning.called is warns
+        if warns:
+            text = logger.warning.call_args.args[0]
+            assert phase in text and "boom" in text and "Fix it." in text
+            assert ("updates may be delayed" in text) is (phase == "DEGRADED")
+
+    def test_unhealthy_without_error_message(self, handle, api, rel, logger):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic("same", phase="FAILED")
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "same")
+        assert "no error message available" in logger.warning.call_args.args[0]
+
+    def test_invalid_config_fails_before_any_api_call(self, handle):
+        with pytest.raises(CompilationError):
+            lightning_table.reconcile_lightning_table_config(
+                handle, make_relation("t"), {"bogus": 1}, "d"
+            )
+        handle.get_rtce_api.assert_not_called()
+
+    def test_already_exists_is_retried_until_it_clears(self, handle, api, rel, monkeypatch):
+        monkeypatch.setattr(
+            control_plane, "sleep_with_backoff", lambda timeout, started_at: iter(range(5))
+        )
+        api.enable.side_effect = [EXISTS, EXISTS, make_rtce_topic()]
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "d")
+        assert api.enable.call_count == 3
+
+    def test_already_exists_that_never_clears_fails(self, handle, api, rel, monkeypatch):
+        monkeypatch.setattr(
+            control_plane, "sleep_with_backoff", lambda timeout, started_at: iter(range(2))
+        )
+        api.enable.side_effect = EXISTS
+        with pytest.raises(DbtDatabaseError, match="still reports it as enabled") as exc_info:
+            lightning_table.reconcile_lightning_table_config(handle, rel, True, "d")
+        assert exc_info.value.__cause__ is EXISTS
+        assert api.enable.call_count == 3
+
+    def test_update_404_race_is_a_failure(self, handle, api, rel):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic("old")
+        api.update.side_effect = NOT_FOUND
+        with pytest.raises(DbtDatabaseError, match="disabled between"):
+            lightning_table.reconcile_lightning_table_config(handle, rel, True, "new")
+
+    @pytest.mark.parametrize(
+        ("err", "match"),
+        [
+            (NO_KEY, "cloud_api_key.*README.md#fine-grained-credentials"),
+            (NO_CLOUD, "cloud_provider.*cloud_region"),
+        ],
+    )
+    @pytest.mark.parametrize("failing", ["get", "enable", "update"])
+    def test_auth_errors_are_rewritten(self, handle, api, rel, failing, err, match):
+        if failing != "get":
+            api.get.side_effect = NOT_FOUND if failing == "enable" else None
+            api.get.return_value = make_rtce_topic("old")
+        getattr(api, failing).side_effect = err
+        with pytest.raises(DbtDatabaseError, match=match) as exc_info:
+            lightning_table.reconcile_lightning_table_config(handle, rel, True, "new")
+        assert exc_info.value.__cause__ is err
+
+    @pytest.mark.parametrize("failing", ["get", "enable", "update"])
+    def test_unrelated_programming_error_passes_through(self, handle, api, rel, failing):
+        err = ProgrammingError("SQL statement cannot be empty")
+        if failing != "get":
+            api.get.side_effect = NOT_FOUND if failing == "enable" else None
+            api.get.return_value = make_rtce_topic("old")
+        getattr(api, failing).side_effect = err
+        with pytest.raises(ProgrammingError) as exc_info:
+            lightning_table.reconcile_lightning_table_config(handle, rel, True, "new")
+        assert exc_info.value is err
+
+    @pytest.mark.parametrize(
+        ("failing", "verb"), [("get", "checking"), ("enable", "enabling"), ("update", "updating")]
+    )
+    def test_other_driver_errors_are_wrapped(self, handle, api, rel, failing, verb):
+        err = OperationalError("gateway timeout", http_status_code=504)
+        if failing != "get":
+            api.get.side_effect = NOT_FOUND if failing == "enable" else None
+            api.get.return_value = make_rtce_topic("old")
+        getattr(api, failing).side_effect = err
+        with pytest.raises(DbtDatabaseError, match=f"Error {verb} lightning table") as exc_info:
+            lightning_table.reconcile_lightning_table_config(handle, rel, True, "new")
+        assert exc_info.value.__cause__ is err
+
+
+class TestDisableLightningTableIfEnabled:
+    @pytest.fixture
+    def adapter(self, handle):
+        adapter = ConfluentAdapter.__new__(ConfluentAdapter)
+        adapter.connections = MagicMock()
+        adapter.connections.get_thread_connection.return_value = SimpleNamespace(handle=handle)
+        adapter.connections.get_thread_handle.return_value = handle
+        return adapter
+
+    def test_disables_when_enabled(self, adapter, api, rel):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic()
+        adapter.disable_lightning_table_if_enabled(rel)
+        assert [c[0] for c in api.method_calls] == ["get", "disable"]
+        api.disable.assert_called_once_with("my_table")
+
+    def test_no_op_when_not_enabled(self, adapter, api, rel):
+        adapter.disable_lightning_table_if_enabled(rel)
+        api.disable.assert_not_called()
+
+    def test_disable_404_race_is_not_a_failure(self, adapter, api, rel):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic()
+        api.disable.side_effect = NOT_FOUND
+        adapter.disable_lightning_table_if_enabled(rel)
+
+    @pytest.mark.parametrize("failing", ["get", "disable"])
+    def test_errors_are_wrapped(self, adapter, api, rel, failing):
+        err = OperationalError("boom", http_status_code=500)
+        if failing == "disable":
+            api.get.side_effect = None
+            api.get.return_value = make_rtce_topic()
+        getattr(api, failing).side_effect = err
+        with pytest.raises(DbtDatabaseError) as exc_info:
+            adapter.disable_lightning_table_if_enabled(rel)
+        assert exc_info.value.__cause__ is err
+
+    def test_auth_error_names_profile_fields(self, adapter, api, rel):
+        api.get.side_effect = NO_KEY
+        with pytest.raises(DbtDatabaseError, match="global_api_key"):
+            adapter.disable_lightning_table_if_enabled(rel)
+
+
+class TestAdapterValidate:
+    @pytest.fixture
+    def adapter(self):
+        return ConfluentAdapter.__new__(ConfluentAdapter)
+
+    def test_falsy_config_skips_all_checks(self, adapter):
+        adapter.validate_lightning_table_config("1-bad name", None, None)
+        adapter.validate_lightning_table_config("1-bad name", False, None)
+
+    def test_checks_name_then_description(self, adapter):
+        with pytest.raises(CompilationError, match="alias"):
+            adapter.validate_lightning_table_config("my-table", True, "d")
+        with pytest.raises(CompilationError, match="non-blank description"):
+            adapter.validate_lightning_table_config("my_table", True, None)
+        adapter.validate_lightning_table_config("my_table", True, "d")

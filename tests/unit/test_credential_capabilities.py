@@ -1,4 +1,4 @@
-"""Which credentials can call the artifact and Tableflow control-plane routes, and the
+"""Which credentials can call the artifact, Tableflow and lightning table control-plane routes, and the
 up-front errors the adapter raises when they can't."""
 
 from types import SimpleNamespace
@@ -45,12 +45,48 @@ def test_can_use_artifact_api(profile, can_use):
         pytest.param(
             {**FLINK, **TABLEFLOW, **CLUSTER_ID}, True, id="tableflow key and cluster id"
         ),
+        pytest.param(
+            {**FLINK, **TABLEFLOW, **CLOUD},
+            True,
+            id="tableflow key and cloud key (cluster lookup)",
+        ),
         pytest.param(GLOBAL, True, id="global key"),
         pytest.param({"auth": "oauth"}, True, id="oauth"),
     ],
 )
 def test_can_use_tableflow(profile, can_use):
     assert make_credentials(**profile).can_use_tableflow is can_use
+
+
+@pytest.mark.parametrize(
+    ("profile", "can_use"),
+    [
+        pytest.param(FLINK, False, id="flink key only"),
+        pytest.param({**FLINK, **TABLEFLOW, **CLUSTER_ID}, False, id="tableflow key only"),
+        pytest.param({**FLINK, **CLOUD}, True, id="cloud key"),
+        pytest.param(GLOBAL, True, id="global key"),
+        pytest.param({"auth": "oauth"}, True, id="oauth"),
+    ],
+)
+def test_can_use_lightning_table(profile, can_use):
+    assert make_credentials(**profile).can_use_lightning_table is can_use
+
+
+@pytest.mark.parametrize(
+    ("profile", "can_infer"),
+    [
+        pytest.param(
+            {**FLINK, "organization_id": "org", "cloud_provider": "aws", "cloud_region": "r"},
+            False,
+            id="flink key",
+        ),
+        pytest.param({**FLINK, **CLOUD}, True, id="cloud key"),
+        pytest.param(GLOBAL, True, id="global key"),
+        pytest.param({"auth": "oauth"}, True, id="oauth"),
+    ],
+)
+def test_can_infer_from_control_plane(profile, can_infer):
+    assert make_credentials(**profile).can_infer_from_control_plane is can_infer
 
 
 class TestRequireCredentials:
@@ -62,14 +98,23 @@ class TestRequireCredentials:
         with pytest.raises(CompilationError, match="database_kafka_cluster_id"):
             adapter_for({**FLINK, **TABLEFLOW}).require_tableflow_credentials()
 
+    def test_lightning_table_credentials_missing(self):
+        with pytest.raises(CompilationError, match="cloud_api_key"):
+            adapter_for(FLINK).require_lightning_table_credentials()
 
-class TestRequireTableflowSchema:
-    def test_model_in_profile_schema_allowed(self):
+    def test_lightning_table_credentials_present(self):
+        adapter_for({**FLINK, **CLOUD}).require_lightning_table_credentials()
+
+
+@pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
+class TestRequireProfileSchema:
+    def test_model_in_profile_schema_allowed(self, feature):
         adapter = adapter_for(GLOBAL)
-        adapter.require_tableflow_schema(adapter.config.credentials.schema)
+        adapter.require_profile_schema(feature, adapter.config.credentials.schema)
 
-    def test_model_in_other_schema_refused(self):
+    def test_model_in_other_schema_refused(self, feature):
         adapter = adapter_for(GLOBAL)
         other_schema = f"not-{adapter.config.credentials.schema}"
-        with pytest.raises(CompilationError, match=other_schema):
-            adapter.require_tableflow_schema(other_schema)
+        with pytest.raises(CompilationError, match=other_schema) as excinfo:
+            adapter.require_profile_schema(feature, other_schema)
+        assert f"`{feature}`" in str(excinfo.value)
