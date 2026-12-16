@@ -6,7 +6,9 @@
      `tableflow` isn't validated here: unlike start_mode/distributed_by, it's
      never baked into this DDL, so a bad value can't doom a --full-refresh
      recreate -- ensure_tableflow_config validates it for real when it
-     actually applies the config. #}
+     actually applies the config. `lightning_table`, unlike `tableflow`, *is* validated in
+     validate_materialization_config before any DDL: a name the lightning-table API rejects
+     should fail before a table is created under that name. #}
   {% do validate_materialization_config() %}
 
   {# Validates and renders in one step ('' when unset) — must run up here so a
@@ -45,10 +47,10 @@ Run with --full-refresh to drop it and recreate it as a materialized table (for 
   {%- if existing_kind == 'regular' -%}
     {{ delete_statement_if_exists(get_statement_name()) }}
     {{ delete_statement_if_exists(get_statement_name('-ddl')) }}
-    {{ disable_old_tableflow_before_drop(existing_relation) }}
+    {{ disable_old_enablements_before_drop(existing_relation) }}
     {{ drop_relation_if_exists(existing_relation) }}
   {%- elif existing_kind == 'materialized_table' and should_full_refresh() -%}
-    {{ disable_old_tableflow_before_drop(existing_relation) }}
+    {{ disable_old_enablements_before_drop(existing_relation) }}
     {% do adapter.drop_materialized_table(existing_relation) %}
   {%- endif -%}
 
@@ -81,6 +83,7 @@ Run with --full-refresh to drop it and recreate it as a materialized table (for 
   {# Same check on every run, whether this statement just created the table,
      evolved it, or was a server-side no-op -- no need to track which. #}
   {{ ensure_tableflow_config(target_relation) }}
+  {{ ensure_lightning_table_config(target_relation) }}
 
   {% do persist_docs(target_relation, model) %}
   {{ run_hooks(post_hooks, inside_transaction=True) }}
