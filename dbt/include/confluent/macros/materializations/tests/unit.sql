@@ -51,7 +51,9 @@
        (confluent__validate_fixture_rows); a `format: sql` fixture's errors are Flink's own.
        The INSERT runs in snapshot, which returns only once the rows have landed: a streaming
        INSERT returns while it is still RUNNING, and the test query could read a partial fixture.
-       Fixtures are literals, so the mode can't change what they insert. #}
+       A YAML/CSV fixture is literals, so the mode can't change what it inserts. A `format: sql`
+       fixture is the user's own SQL, and runs in snapshot too: one that calls a UDF fails,
+       because snapshot rejects UDFs. #}
     {% call statement('insert_' ~ loop.index, execution_mode='snapshot', time_limited=True) -%}
       {{ insert_unit_test_fixture(temp_relation, cte.body) }}
     {%- endcall %}

@@ -1,9 +1,11 @@
 import logging
 import time
+from typing import NoReturn
 
 import agate
-from confluent_sql import Cursor
+from confluent_sql import Connection, Cursor
 from confluent_sql.exceptions import RequestTimeoutError
+from confluent_sql.statement import Phase, Statement
 from dbt_common.exceptions import DbtDatabaseError
 
 logger = logging.getLogger(__name__)
@@ -114,14 +116,72 @@ def stop_statement_best_effort(cursor: Cursor) -> None:
         logger.warning("Could not stop the timed-out statement: %s", e)
 
 
+class StatementDidNotComplete(DbtDatabaseError):
+    """A test statement's results ended, but the statement ended in a phase other than
+    COMPLETED (stopped or failed), so its results may be partial. A DbtDatabaseError, so dbt
+    reports the test as an error, never as a pass or a failure."""
+
+    def __init__(self, statement: Statement) -> None:
+        detail = statement.status.get("detail") or "no detail given"
+        super().__init__(
+            f"Test statement '{statement.name}' ended as {statement.phase.value}, not "
+            f"COMPLETED, so its results may be partial: {detail}"
+        )
+        self.statement_name = statement.name
+        self.phase = statement.phase
+
+
+def _raise_time_limit_exceeded(cursor: Cursor, limit_secs: float) -> NoReturn:
+    name = cursor.statement.name if cursor.statement else None
+    stop_statement_best_effort(cursor)
+    raise StatementTimeLimitExceeded(name, limit_secs)
+
+
+def wait_until_completed(
+    connection: Connection,
+    cursor: Cursor,
+    deadline: float,
+    limit_secs: float,
+    poll_interval: float = 1.0,
+) -> None:
+    """Wait for the cursor's statement to reach a terminal phase, and require it be COMPLETED.
+
+    End of results alone doesn't prove the statement completed: a statement that stopped or
+    failed part way also stops paging, and its rows would be judged as if they were all of them.
+
+    Raises StatementDidNotComplete for any other terminal phase, and StatementTimeLimitExceeded
+    (stopping the statement) if it is still running at `deadline`.
+    """
+    statement = cursor.statement
+    while True:
+        try:
+            statement = connection.get_statement(statement)
+        except RequestTimeoutError:
+            # One slow status request, not a verdict on the statement: ask again.
+            logger.debug("A statement status request timed out; retrying")
+        else:
+            if statement.phase is Phase.COMPLETED:
+                return
+            if statement.phase.is_terminal:
+                raise StatementDidNotComplete(statement)
+        if time.monotonic() >= deadline:
+            _raise_time_limit_exceeded(cursor, limit_secs)
+        time.sleep(poll_interval)
+
+
 def read_until_complete(
-    cursor: Cursor, deadline: float, limit_secs: float, poll_interval: float = 1.0
+    connection: Connection,
+    cursor: Cursor,
+    deadline: float,
+    limit_secs: float,
+    poll_interval: float = 1.0,
 ) -> list:
-    """Read every result row of a bounded statement: until the driver reports end of results.
+    """Read every result row of a bounded statement, and return them once it has COMPLETED.
 
     Works whether the driver returned from `execute` before or after the statement completed:
-    it polls until `may_have_results` turns False, which is only at end of results. A changelog
-    result is returned compressed to its final rows.
+    it polls until `may_have_results` turns False, which is only at end of results, then checks
+    the statement completed (see wait_until_completed). A changelog result is returned
+    compressed to its final rows.
 
     `deadline` is a `time.monotonic()` time; reaching it stops the statement and raises
     StatementTimeLimitExceeded (`limit_secs` is only named in the error).
@@ -130,9 +190,7 @@ def read_until_complete(
     rows: list = []
     while cursor.may_have_results:
         if time.monotonic() >= deadline:
-            name = cursor.statement.name if cursor.statement else None
-            stop_statement_best_effort(cursor)
-            raise StatementTimeLimitExceeded(name, limit_secs)
+            _raise_time_limit_exceeded(cursor, limit_secs)
         try:
             if compressor is not None:
                 rows = compressor.get_current_snapshot(_BATCH_SIZE)
@@ -142,10 +200,17 @@ def read_until_complete(
                 if batch:
                     continue
         except RequestTimeoutError:
-            # One slow page, not a verdict on the statement: ask again.
+            if not cursor.is_streaming:
+                # A snapshot fetch blocks across pages and has already retried timeouts for a
+                # while before raising. The rows it took from the reader before the timeout
+                # are lost with the exception, so asking again would judge a partial result.
+                raise
+            # A streaming fetch makes one page request and leaves the cursor untouched when
+            # it times out: one slow page, not a verdict on the statement. Ask again.
             logger.debug("A results request timed out; retrying")
         time.sleep(poll_interval)
     if compressor is not None:
         # Results may have arrived between the last snapshot and the end of results.
         rows = compressor.get_current_snapshot(_BATCH_SIZE)
+    wait_until_completed(connection, cursor, deadline, limit_secs, poll_interval)
     return rows
