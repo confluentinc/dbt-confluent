@@ -16,6 +16,7 @@
 - [Model Configuration](#model-configuration)
   - [Validation](#validation)
   - [Tableflow](#tableflow)
+  - [Lightning tables](#lightning-tables)
   - [Distributed By](#distributed-by)
   - [Statement Properties](#statement-properties)
   - [Compute Pool](#compute-pool)
@@ -127,6 +128,7 @@ concept page for the underlying feature.
 | `start_mode` | Where the query starts (or, on an in-place evolution, restarts) reading; see [`start_mode`](#materialized-table-start-mode) below. |
 | `statement_properties` | See [Statement Properties](#statement-properties). |
 | `tableflow` | See [Tableflow](#tableflow). Checked on every run: create or in-place evolution alike. |
+| `lightning_table` | See [Lightning tables](#lightning-tables). |
 | `statement_name` | See [Deterministic Statement Names](#deterministic-statement-names). Details below. |
 | `compute_pool_id` | See [Compute Pool](#compute-pool). |
 
@@ -236,6 +238,7 @@ concept page for the underlying execution model.
 | `compute_pool_id` | See [Compute Pool](#compute-pool). |
 | `statement_properties` | See [Statement Properties](#statement-properties). Applies only to the INSERT statement, not the CREATE TABLE DDL; for the DDL side, use `with` instead. |
 | `tableflow` | See [Tableflow](#tableflow). |
+| `lightning_table` | See [Lightning tables](#lightning-tables). |
 
 #### Streaming Table: Schema Drift / Reconciliation Behavior
 
@@ -359,6 +362,7 @@ for the underlying feature.
 | `statement_name` | See [Deterministic Statement Names](#deterministic-statement-names). |
 | `compute_pool_id` | See [Compute Pool](#compute-pool). |
 | `tableflow` | See [Tableflow](#tableflow). |
+| `lightning_table` | See [Lightning tables](#lightning-tables). |
 
 #### Streaming Source: Schema Drift / Reconciliation Behavior
 
@@ -421,6 +425,7 @@ concept page for the underlying execution model.
 | `statement_name` | See [Deterministic Statement Names](#deterministic-statement-names). |
 | `compute_pool_id` | See [Compute Pool](#compute-pool). |
 | `tableflow` | See [Tableflow](#tableflow). |
+| `lightning_table` | See [Lightning tables](#lightning-tables). |
 | `ignore_unsupported_config` | See [Validation](#validation). |
 
 #### Table: Schema Drift / Reconciliation Behavior
@@ -480,7 +485,7 @@ Only three dbt-confluent config keys apply to `view`:
 | `ignore_unsupported_config` | See [Validation](#validation). |
 
 Most other cross-materialization config keys don't apply here: `with`, `distributed_by`,
-and `tableflow`, for example, all require a real Kafka-backed table, and this list isn't exhaustive.
+`tableflow` and `lightning_table`, for example, all require a real Kafka-backed table, and this list isn't exhaustive.
 Setting any of dbt-confluent's other config keys on a `view` model fails at compile time; see
 [Validation](#validation).
 
@@ -789,7 +794,7 @@ Each per-materialization section links back to the specific subsections below th
 
 Setting a dbt-confluent config key on a materialization that doesn't use it fails the run immediately with a clear error, rather than silently doing nothing. For example, `config(materialized='table', statement_properties={...})` fails at compile time (`statement_properties` is only read by `streaming_table` and `materialized_table`), instead of the value being silently ignored.
 
-This only ever checks dbt-confluent's own config keys (`with`, `distributed_by`, `connector`, `on_schema_drift`, `statement_name`, `compute_pool_id`, `statement_properties`, `start_mode`, `tableflow`, `language`, `artifact_id`, `artifact_path`, `path`, `connections`, `ignore_unsupported_config`) against the materialization you're using. Any other config key, including your own custom keys read by your own hooks or macros, is never inspected and never affected by this check.
+This only ever checks dbt-confluent's own config keys (`with`, `distributed_by`, `connector`, `on_schema_drift`, `statement_name`, `compute_pool_id`, `statement_properties`, `start_mode`, `tableflow`, `lightning_table`, `language`, `artifact_id`, `artifact_path`, `path`, `connections`, `ignore_unsupported_config`) against the materialization you're using. Any other config key, including your own custom keys read by your own hooks or macros, is never inspected and never affected by this check.
 
 If a key name genuinely collides with one of dbt-confluent's own (an unlikely but possible coincidence), opt it out per model with `ignore_unsupported_config`:
 
@@ -904,10 +909,33 @@ A mapping with various tableflow topic-level configuration settings:
 - Tableflow's control-plane routes require one of:
   - `auth: oauth`.
   - A Global API key (`global_api_key` / `global_api_secret`).
-  - A Tableflow API key (`tableflow_api_key` / `tableflow_api_secret`) together with `database_kafka_cluster_id` (the `lkc-...` id of the `schema`, or `dbname`, cluster), since a Tableflow key can't look the cluster id up itself.
-  - A Flink-region or Cloud API key is not enough. dbt checks this before running any statement for a model that sets `tableflow`, and fails with a compile error if the profile can't use Tableflow.
+  - A Tableflow API key (`tableflow_api_key` / `tableflow_api_secret`) together with either `database_kafka_cluster_id` (the `lkc-...` id of the `schema`, or `dbname`, cluster) or a Cloud API key (`cloud_api_key` / `cloud_api_secret`) that looks the cluster id up, since a Tableflow key can't look it up itself.
+  - A Flink-region key, or a Cloud key alone, is not enough. dbt checks this before running any statement for a model that sets `tableflow`, and fails with a compile error if the profile can't use Tableflow.
   - If you previously ran your models with only the flink API key configured, you may need to generate a new key for Tableflow.
   - Note that a global API works for the Flink APIs as well, so you do not need to provide both.
+
+### Lightning tables
+
+```sql
+{{ config(materialized='table', lightning_table=true) }}                                   -- description := the model's `description`
+{{ config(materialized='table', lightning_table={'description': 'Orders, for lookups'}) }} -- explicit override
+```
+
+A lightning table (RTCE) is enabled on the Kafka topic behind a model. It can be added to any materialization that owns a real Kafka-backed table ([`table`](#table), [`streaming_table`](#streaming-table), [`streaming_source`](#streaming-source), [`materialized_table`](#materialized-table)). Its only setting is a description.
+
+- `true`, or a mapping without `description`, uses the model's dbt `description`. An explicit `description` in the mapping wins. The only key a mapping accepts is `description`; anything else is a compile error.
+- The description must be 1 to 2048 characters and not blank. It is never truncated: too long, or missing, is a compile error saying how to fix it.
+- Unset, `false` or `{}` does nothing, with no API calls.
+
+It is reconciled on every run: enabled when absent (this can take a few minutes), updated when the description differs from the live one, and otherwise left alone. If it is `FAILED` or `DEGRADED` (still queryable, but updates may be delayed), the run warns, but never fails. Removing the `lightning_table` config does not disable an existing lightning table. On `--full-refresh` of a model that sets `lightning_table`, it is disabled before the table is dropped and re-enabled after the recreate.
+
+The config is validated before any DDL runs, so a name or description the API rejects fails before a table is created. A lightning table's name must start with a letter and contain only letters, digits and underscores; set the model's `alias` if yours doesn't. (A `name_prefix`'s hyphens are already turned into underscores.)
+
+**Credentials and scope:**
+
+- Requires `auth: oauth`, a Global API key, or a Cloud API key (`cloud_api_key` / `cloud_api_secret`). A Flink-region or Tableflow key is not enough. See [Fine-grained credentials](README.md#fine-grained-credentials).
+- The cloud and region must be known: set `cloud_provider` and `cloud_region` if you use a private-networking `endpoint`.
+- The model must be in the profile's `database` and `schema`, since calls always target that environment and the Kafka cluster behind the `schema`.
 
 ### Distributed By
 
