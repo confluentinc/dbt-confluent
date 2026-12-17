@@ -713,6 +713,12 @@ class ConfluentAdapter(SQLAdapter):
         )
 
     @available
+    def require_lightning_table_scope(self) -> None:
+        """Raise before any DDL if the connection's cloud and region, which enabling a lightning
+        table needs, can't be determined. See `lightning_table.require_lightning_table_scope`."""
+        lightning_table.require_lightning_table_scope(self.connections.get_thread_handle())
+
+    @available
     def disable_lightning_table_if_enabled(self, relation: BaseRelation) -> None:
         """Disable the lightning table on `relation`'s backing Kafka topic if enabled.
 

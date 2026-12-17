@@ -148,6 +148,21 @@ def reconcile_lightning_table_config(
         warn_lightning_table_unhealthy(relation, existing)
 
 
+def require_lightning_table_scope(handle: Connection) -> None:
+    """Raise if `handle`'s cloud and region can't be determined, before any DDL.
+
+    Only the driver's `enable` needs them; `get`/`disable` don't. Without this check, a
+    `--full-refresh` on a profile whose scope can't be resolved (a nonstandard `endpoint`, no
+    `cloud_provider`/`cloud_region`, nothing to infer them from) would disable the existing
+    lightning table and drop and recreate the table before `enable` failed. `cloud_scope()` makes
+    no request, and uses exactly what `enable` will, inferred values included.
+    """
+    try:
+        handle.get_rtce_api().cloud_scope()
+    except ProgrammingError as e:
+        reraise_lightning_table_auth_error(e)
+
+
 def warn_lightning_table_unhealthy(relation: BaseRelation, existing: RtceTopic) -> None:
     """Warn (never fail the run) that a lightning table is FAILED/DEGRADED."""
     detail = existing.status.error_message or "no error message available"

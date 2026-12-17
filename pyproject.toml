@@ -166,8 +166,9 @@ directory = "trivial"
 name = ""
 showcontent = false
 
-# DRAFT: temporary pin to confluentinc/confluent-sql main at the merge of PR #351 (lightning table /
-# RTCE enablement, and cloud-key reach for the organization and Kafka cluster lookups).
+# DRAFT: temporary pin to confluentinc/confluent-sql main at the merge of PR #362, on top of PR #351
+# (lightning table / RTCE enablement, cloud-key reach for the organization and Kafka cluster
+# lookups, and the public `RtceApi.cloud_scope()` used to fail fast before any DDL).
 # Remove, and bump the "confluent-sql" requirement above, once 0.11.x is released.
 [tool.uv.sources]
-confluent-sql = { git = "https://github.com/confluentinc/confluent-sql.git", rev = "7c9f11e527c2afbad8f097f241d6a72a4ea07f9c" }
+confluent-sql = { git = "https://github.com/confluentinc/confluent-sql.git", rev = "0b15376de897e84078bd2131fee32cb6d54486c2" }

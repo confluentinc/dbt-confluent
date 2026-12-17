@@ -934,7 +934,7 @@ The config is validated before any DDL runs, so a name or description the API re
 **Credentials and scope:**
 
 - Requires `auth: oauth`, a Global API key, or a Cloud API key (`cloud_api_key` / `cloud_api_secret`). A Flink-region or Tableflow key is not enough. See [Fine-grained credentials](README.md#fine-grained-credentials).
-- The cloud and region must be known: set `cloud_provider` and `cloud_region` if you use a private-networking `endpoint`.
+- The cloud and region must be known: set `cloud_provider` and `cloud_region` if you use a private-networking `endpoint` that isn't a standard `flink.<region>.<cloud>[.private].confluent.cloud` host. This is checked before any DDL, so a `--full-refresh` never disables and drops a lightning table it then can't re-enable.
 - The model must be in the profile's `database` and `schema`, since calls always target that environment and the Kafka cluster behind the `schema`.
 
 ### Distributed By

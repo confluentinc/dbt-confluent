@@ -28,6 +28,7 @@
   {% endif %}
   {% if execute and config.get('lightning_table') and adapter.materialization_consumes(materialized, 'lightning_table') %}
     {% do adapter.require_lightning_table_credentials() %}
+    {% do adapter.require_lightning_table_scope() %}
     {% do adapter.require_profile_relation('lightning_table', this.database, this.schema) %}
     {% do adapter.validate_lightning_table_config(this.identifier, config.get('lightning_table'), model.description) %}
   {% endif %}

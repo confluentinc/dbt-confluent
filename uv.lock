@@ -191,7 +191,7 @@ wheels = [
 [[package]]
 name = "confluent-sql"
 version = "0.11.0rc0"
-source = { git = "https://github.com/confluentinc/confluent-sql.git?rev=7c9f11e527c2afbad8f097f241d6a72a4ea07f9c#7c9f11e527c2afbad8f097f241d6a72a4ea07f9c" }
+source = { git = "https://github.com/confluentinc/confluent-sql.git?rev=0b15376de897e84078bd2131fee32cb6d54486c2#0b15376de897e84078bd2131fee32cb6d54486c2" }
 dependencies = [
     { name = "httpx" },
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
@@ -411,7 +411,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "agate", specifier = ">=1.7.0,<1.10" },
-    { name = "confluent-sql", git = "https://github.com/confluentinc/confluent-sql.git?rev=7c9f11e527c2afbad8f097f241d6a72a4ea07f9c" },
+    { name = "confluent-sql", git = "https://github.com/confluentinc/confluent-sql.git?rev=0b15376de897e84078bd2131fee32cb6d54486c2" },
     { name = "dbt-adapters", specifier = "~=1.24.5" },
     { name = "dbt-common", specifier = ">=1.37.5,<1.40" },
     { name = "dbt-core", specifier = "~=1.12.0" },

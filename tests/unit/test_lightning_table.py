@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from confluent_sql import RtcePhase, RtceTopic
+from confluent_sql import RtceApi, RtcePhase, RtceTopic
 from confluent_sql.exceptions import (
     OperationalError,
     ProgrammingError,
@@ -294,6 +294,62 @@ class TestDisableLightningTableIfEnabled:
         api.get.side_effect = NO_KEY
         with pytest.raises(DbtDatabaseError, match="global_api_key"):
             adapter.disable_lightning_table_if_enabled(rel)
+
+
+class TestRequireLightningTableScope:
+    """The pre-DDL scope check. Uses a real `RtceApi` (with a mock requester) so the driver's
+    own `cloud_scope()` resolution and error text are what's exercised, not a stand-in."""
+
+    NONSTANDARD_ENDPOINT = "https://flink.internal.example.com"
+
+    @staticmethod
+    def adapter_with_scope(cloud_provider, cloud_region, endpoint):
+        request = MagicMock()
+        rtce_api = RtceApi(
+            request,
+            environment_id="env-1",
+            resolve_kafka_cluster_id=lambda: "lkc-1",
+            cloud_provider=cloud_provider,
+            cloud_region=cloud_region,
+            endpoint=endpoint,
+        )
+        handle = MagicMock()
+        handle.get_rtce_api.return_value = rtce_api
+        adapter = ConfluentAdapter.__new__(ConfluentAdapter)
+        adapter.connections = MagicMock()
+        adapter.connections.get_thread_handle.return_value = handle
+        return adapter, request
+
+    @pytest.mark.parametrize(
+        ("cloud_provider", "cloud_region", "endpoint"),
+        [
+            pytest.param("aws", "us-west-2", None, id="supplied or inferred"),
+            pytest.param("aws", "us-west-2", NONSTANDARD_ENDPOINT, id="explicit beats endpoint"),
+            pytest.param(None, None, "https://flink.us-west-2.aws.confluent.cloud", id="public"),
+            pytest.param(
+                None, None, "https://flink.us-west-2.aws.private.confluent.cloud", id="private"
+            ),
+        ],
+    )
+    def test_resolvable_scope_passes_without_a_request(
+        self, cloud_provider, cloud_region, endpoint
+    ):
+        adapter, request = self.adapter_with_scope(cloud_provider, cloud_region, endpoint)
+        adapter.require_lightning_table_scope()
+        request.assert_not_called()
+
+    def test_unresolvable_scope_names_profile_fields_without_a_request(self):
+        adapter, request = self.adapter_with_scope(None, None, self.NONSTANDARD_ENDPOINT)
+        with pytest.raises(DbtDatabaseError, match="cloud_provider.*cloud_region") as exc_info:
+            adapter.require_lightning_table_scope()
+        assert isinstance(exc_info.value.__cause__, ProgrammingError)
+        request.assert_not_called()
+
+    def test_unrelated_programming_error_is_not_relabeled(self, handle, api):
+        api.cloud_scope.side_effect = err = ProgrammingError("something else entirely")
+        with pytest.raises(ProgrammingError) as exc_info:
+            lightning_table.require_lightning_table_scope(handle)
+        assert exc_info.value is err
 
 
 class TestAdapterValidate:
