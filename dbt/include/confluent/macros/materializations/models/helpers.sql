@@ -323,11 +323,11 @@ WITH (
        streaming_query (streaming_table.sql). This also keeps a DDL-mode
        profile (snapshot_ddl, streaming_ddl) away from the dry-run. Any other
        materialization keeps the temp-table CTAS's old resolution: the
-       model's execution_mode config, else the profile's. The model's
+       model's execution_mode config, else the profile's (the mapping is
+       adapter.select_query_execution_mode, shared with unit tests). The model's
        statement_properties aren't passed, just as they never were to the
        temp-table CTAS. #}
-    {% set dry_run_modes = {'table': 'snapshot', 'streaming_table': 'streaming_query'} %}
-    {% set dry_run_mode = dry_run_modes.get(
+    {% set dry_run_mode = adapter.select_query_execution_mode(
       config.get('materialized'), config.get('execution_mode', none)
     ) %}
     {% set dry_run_columns = adapter.get_columns_from_dry_run(
