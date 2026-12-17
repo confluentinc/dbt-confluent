@@ -20,6 +20,17 @@
     ) dbt_internal_test_with_fallback
 {%- endmacro %}
 
+{# dbt-core's get_fixture_sql calls this hook while rendering a `dict` or `csv` fixture's rows; a
+   `format: sql` fixture never reaches it. A constructed-type column (ARRAY, MAP, ...) can't take
+   a YAML or CSV value, so a row supplying one is refused here, naming the column, before any
+   fixture table exists. The relation is the one get_fixture_sql reads the columns of. #}
+{% macro confluent__validate_fixture_rows(rows, row_number) -%}
+  {%- if execute -%}
+    {%- set input_relation = defer_relation if (defer_relation and not load_relation(this)) else this -%}
+    {%- do adapter.validate_fixture_rows(input_relation, rows) -%}
+  {%- endif -%}
+{%- endmacro %}
+
 {# Loads a unit test fixture's rows (the body from the CTE stripper) into its temp table. #}
 {% macro insert_unit_test_fixture(temp_relation, body) -%}
   INSERT INTO {{ temp_relation }} {{ body }}
