@@ -68,9 +68,10 @@ class ConfluentCredentials(Credentials):
     profiles.yml to connect to new adapter
     """
 
-    # Optional with `auth: oauth` or a Global API key, where the driver infers it (and, if it is
-    # supplied, verifies the credential can reach that organization). Required with any other
-    # API key, which can't discover it: see `_validate_inferable`. An empty string (what
+    # Optional with `auth: oauth`, a Global API key or a Cloud resource management key
+    # (`cloud_api_key`), where the driver infers it (and, if it is supplied, verifies the
+    # credential can reach that organization). Required with a Flink-region or Tableflow key
+    # alone, which can't discover it: see `_validate_inferable`. An empty string (what
     # `dbt init` writes for a blank prompt) means omitted.
     organization_id: str | None = None
     # Authentication mode passed straight through to confluent_sql.connect()'s own `auth`
@@ -87,18 +88,19 @@ class ConfluentCredentials(Credentials):
     flink_api_key: str | None = None
     flink_api_secret: str | None = None
     # Scoped key pairs for control-plane routes, used by the driver only when no Global pair
-    # is set: `cloud_*` for Flink artifacts (`function`), `tableflow_*` for Tableflow.
+    # is set: `cloud_*` (Cloud resource management) for Flink artifacts (`function`), lightning
+    # tables, and the organization and Kafka cluster lookups; `tableflow_*` for Tableflow.
     cloud_api_key: str | None = None
     cloud_api_secret: str | None = None
     tableflow_api_key: str | None = None
     tableflow_api_secret: str | None = None
     # `lkc-...` id of the Kafka cluster backing `schema`; skips the driver's lookup, which
-    # needs a Global key or OAuth (#105).
+    # needs OAuth, a Global key or a `cloud_*` key (#105).
     database_kafka_cluster_id: str | None = None
     # Optional ("poolless"): when omitted, Confluent Cloud Flink runs statements
     # in the environment+region default compute pool (provisioning if necessary).
     compute_pool_id: str | None = None
-    # Optional with `auth: oauth` or a Global API key: the driver infers whichever is omitted
+    # Optional with `auth: oauth`, a Global API key or a `cloud_*` key: the driver infers whichever is omitted
     # from the Kafka cluster named by `dbname` (or `database_kafka_cluster_id`), and checks the
     # one that is supplied against it. Not derivable for private networking: pass `endpoint`.
     cloud_provider: str | None = None
@@ -125,10 +127,18 @@ class ConfluentCredentials(Credentials):
     @property
     def can_use_tableflow(self) -> bool:
         """Whether these credentials can call Tableflow routes. A Tableflow key can't look up
-        the Kafka cluster id itself, so it also needs `database_kafka_cluster_id` (#105)."""
+        the Kafka cluster id itself, so it also needs `database_kafka_cluster_id` or a `cloud_*`
+        key, which can (#105)."""
         return self.auth == "oauth" or bool(
-            self.global_api_key or (self.tableflow_api_key and self.database_kafka_cluster_id)
+            self.global_api_key
+            or (self.tableflow_api_key and (self.database_kafka_cluster_id or self.cloud_api_key))
         )
+
+    @property
+    def can_use_lightning_table(self) -> bool:
+        """Whether these credentials can call the lightning table (RTCE) routes: OAuth, a Global
+        key or a `cloud_*` key. The same credential also resolves the Kafka cluster id."""
+        return self.auth == "oauth" or bool(self.global_api_key or self.cloud_api_key)
 
     @property
     def unique_field(self):
@@ -165,9 +175,15 @@ class ConfluentCredentials(Credentials):
     @property
     def can_infer_from_control_plane(self) -> bool:
         """Whether the driver can look up the organization and cloud settings itself: only
-        with `auth: oauth` or a Global API key, the credentials that reach the control plane
-        organization and cluster lookups. (A `cloud_*` or `tableflow_*` key can't.)"""
-        return self.auth == "oauth" or bool(self.global_api_key or self.global_api_secret)
+        with `auth: oauth`, a Global API key or a `cloud_*` key, the credentials that reach the
+        control plane organization and cluster lookups. (A Flink-region or `tableflow_*` key
+        can't.) Either half of a pair counts; the driver rejects a half-supplied pair itself."""
+        return self.auth == "oauth" or bool(
+            self.global_api_key
+            or self.global_api_secret
+            or self.cloud_api_key
+            or self.cloud_api_secret
+        )
 
     def __post_init__(self):
         """Reject an invalid `name_prefix`, or omissions the driver can't make up for, when the
@@ -179,8 +195,8 @@ class ConfluentCredentials(Credentials):
         self._validate_inferable()
 
     def _validate_inferable(self) -> None:
-        """With only a Flink-region or scoped key (not `auth: oauth` or a Global API key) nothing
-        can be inferred, so the organization, and the cloud settings or an `endpoint`, must be
+        """With only a Flink-region or Tableflow key (not `auth: oauth`, a Global API key or a
+        Cloud resource management key) nothing can be inferred, so the organization, and the cloud settings or an `endpoint`, must be
         in the profile. The driver would refuse these too, but only at connect time with a
         message that doesn't name profile fields. A profile with no credentials at all is left
         for the driver to reject: that's the real problem to report."""
@@ -199,15 +215,17 @@ class ConfluentCredentials(Credentials):
         if not self.organization_id:
             raise DbtRuntimeError(
                 "`organization_id` is required in your profile with a Flink-region API key: "
-                "only `auth: oauth` or a Global API key (`global_api_key`/`global_api_secret`) "
-                "lets it be inferred."
+                "it can only be inferred with `auth: oauth`, a Global API key "
+                "(`global_api_key`/`global_api_secret`), or a Cloud resource management key "
+                "(`cloud_api_key`/`cloud_api_secret`)."
             )
         if not self.endpoint and not (self.cloud_provider and self.cloud_region):
             raise DbtRuntimeError(
                 "Set `cloud_provider` and `cloud_region` (or `endpoint`) in your profile: with a "
-                "Flink-region API key they can't be inferred. Only `auth: oauth` or a Global API "
-                "key (`global_api_key`/`global_api_secret`) lets them be inferred from the "
-                "Kafka cluster named by `dbname`."
+                "Flink-region API key they can't be inferred. They can be inferred from the "
+                "Kafka cluster named by `dbname` with `auth: oauth`, a Global API key "
+                "(`global_api_key`/`global_api_secret`), or a Cloud resource management key "
+                "(`cloud_api_key`/`cloud_api_secret`)."
             )
 
 
@@ -733,7 +751,7 @@ class ConfluentConnectionManager(SQLConnectionManager):
                 database_kafka_cluster_id=credentials.database_kafka_cluster_id,
                 environment_id=credentials.database,
                 compute_pool_id=credentials.compute_pool_id,
-                # "" = omitted: the driver infers it (oauth / Global key), or rejects it. A supplied
+                # "" = omitted: the driver infers it (oauth / Global / cloud key), or rejects it. A supplied
                 # value makes the driver verify the credential can reach that organization.
                 organization_id=credentials.organization_id or "",
                 cloud_provider=credentials.cloud_provider,

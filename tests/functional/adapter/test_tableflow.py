@@ -120,7 +120,7 @@ class TestTableTableflow(_TableflowFixtures):
         assert topic is not None, "Tableflow was not enabled on create"
         assert topic.phase.name == "RUNNING"
 
-        # --full-refresh: disable_old_tableflow_before_drop must disable the
+        # --full-refresh: disable_old_enablements_before_drop must disable the
         # existing topic before the drop, and ensure_tableflow_config must
         # enable a fresh one on the recreated table afterward.
         results = run_dbt(["run", "--full-refresh"])
