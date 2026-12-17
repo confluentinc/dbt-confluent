@@ -555,12 +555,14 @@ class ConfluentConnectionManager(SQLConnectionManager):
         limit: int | None,
         deadline: float | None = None,
         limit_secs: float | None = None,
+        connection: confluent_sql.Connection | None = None,
     ) -> "agate.Table":
         """The cursor's results as an agate table.
 
         With a `deadline` (a `time.monotonic()` time) the statement is bounded, and every result
         row is read until it completes, raising StatementTimeLimitExceeded at the deadline
-        (`limit_secs` is the limit, for the error). Otherwise today's polling fetch is used.
+        (`limit_secs` is the limit, for the error). `connection` is then required, to check the
+        statement's final phase. Otherwise today's polling fetch is used.
         """
         from dbt_common.clients.agate_helper import table_from_data_flat
 
@@ -572,7 +574,11 @@ class ConfluentConnectionManager(SQLConnectionManager):
             if deadline is None:
                 rows = fetch_from_cursor(cursor, limit)
             else:
-                rows = read_until_complete(cursor, deadline, limit_secs or 0)
+                if connection is None:
+                    raise DbtRuntimeError(
+                        "Reading a statement to completion needs its connection."
+                    )
+                rows = read_until_complete(connection, cursor, deadline, limit_secs or 0)
             data = cls.process_results(column_names, rows)
 
         return table_from_data_flat(data, column_names)
@@ -635,7 +641,11 @@ class ConfluentConnectionManager(SQLConnectionManager):
             response = self.get_response(cursor)
             if fetch:
                 table = self.get_result_from_cursor(
-                    cursor, limit, deadline if read_to_completion else None, limit_secs
+                    cursor,
+                    limit,
+                    deadline if read_to_completion else None,
+                    limit_secs,
+                    connection=self.get_thread_handle(),
                 )
             else:
                 cursor.close()
