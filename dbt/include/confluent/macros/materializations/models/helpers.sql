@@ -14,15 +14,21 @@
       {% do observed_config.update({key: value}) %}
     {% endif %}
   {% endfor %}
-  {% do adapter.validate_materialization_config(config.get('materialized'), observed_config) %}
+  {% set materialized = config.get('materialized') %}
+  {% do adapter.validate_materialization_config(materialized, observed_config) %}
   {#- Before any DDL. `tableflow` is only checked for credentials and schema here: the rest of
       it is validated by ensure_tableflow_config, which runs last, after the table exists.
       `lightning_table` is validated in full (including the table name and description),
-      since a name the API rejects shouldn't fail only after the table was created. -#}
-  {% if execute and config.get('tableflow') %}{% do adapter.require_tableflow_credentials() %}{% do adapter.require_profile_schema('tableflow', this.schema) %}{% endif %}
-  {% if execute and config.get('lightning_table') %}
+      since a name the API rejects shouldn't fail only after the table was created.
+      Each is checked only on a materialization that consumes it: on any other, the key got
+      past the check above only via ignore_unsupported_config, so it is the user's own. -#}
+  {% if execute and config.get('tableflow') and adapter.materialization_consumes(materialized, 'tableflow') %}
+    {% do adapter.require_tableflow_credentials() %}
+    {% do adapter.require_profile_relation('tableflow', this.database, this.schema) %}
+  {% endif %}
+  {% if execute and config.get('lightning_table') and adapter.materialization_consumes(materialized, 'lightning_table') %}
     {% do adapter.require_lightning_table_credentials() %}
-    {% do adapter.require_profile_schema('lightning_table', this.schema) %}
+    {% do adapter.require_profile_relation('lightning_table', this.database, this.schema) %}
     {% do adapter.validate_lightning_table_config(this.identifier, config.get('lightning_table'), model.description) %}
   {% endif %}
 {% endmacro %}

@@ -223,3 +223,29 @@ class TestValidateMaterializationConfig:
                 materialization,
                 {"statement_name": "custom", "compute_pool_id": "lfcp-1"},
             )
+
+
+class TestMaterializationConsumes:
+    """Gates the `tableflow` / `lightning_table` pre-DDL checks in the
+    `validate_materialization_config()` macro, so a key opted out with
+    `ignore_unsupported_config` on a materialization that doesn't consume it
+    (e.g. `view`) is left to the user's own macros, not validated as ours."""
+
+    @pytest.mark.parametrize("key", ["tableflow", "lightning_table"])
+    def test_kafka_backed_materializations_consume_feature_keys(self, adapter, key):
+        for materialization in (
+            "table",
+            "streaming_source",
+            "streaming_table",
+            "materialized_table",
+        ):
+            assert adapter.materialization_consumes(materialization, key)
+
+    @pytest.mark.parametrize("key", ["tableflow", "lightning_table"])
+    @pytest.mark.parametrize("materialization", ["view", "function"])
+    def test_topicless_materializations_do_not(self, adapter, materialization, key):
+        assert not adapter.materialization_consumes(materialization, key)
+
+    def test_unknown_materialization_is_assumed_to_consume(self, adapter):
+        # validate_materialization_config doesn't police these either; keep the checks on.
+        assert adapter.materialization_consumes("my_custom_materialization", "lightning_table")

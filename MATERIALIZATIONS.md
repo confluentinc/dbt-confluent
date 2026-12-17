@@ -935,7 +935,7 @@ The config is validated before any DDL runs, so a name or description the API re
 
 - Requires `auth: oauth`, a Global API key, or a Cloud API key (`cloud_api_key` / `cloud_api_secret`). A Flink-region or Tableflow key is not enough. See [Fine-grained credentials](README.md#fine-grained-credentials).
 - The cloud and region must be known: set `cloud_provider` and `cloud_region` if you use a private-networking `endpoint`.
-- The model must be in the profile's `schema`, since calls always target the Kafka cluster behind it.
+- The model must be in the profile's `database` and `schema`, since calls always target that environment and the Kafka cluster behind the `schema`.
 
 ### Distributed By
 

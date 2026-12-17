@@ -252,21 +252,42 @@ class ConfluentAdapter(SQLAdapter):
             )
 
     @available
-    def require_profile_schema(self, feature: str, schema: str) -> None:
+    def require_profile_relation(self, feature: str, database: str, schema: str) -> None:
         """Raise before any `feature` (`tableflow` / `lightning_table`) call if the model isn't
-        in the profile's `schema`.
+        in the profile's `database` (environment) and `schema` (Kafka cluster).
 
-        The driver aims every such call at the Kafka cluster behind the profile's `schema`, so
-        a model with a `+schema` override would enable the feature on the wrong cluster.
+        The driver aims every such call at the connection's environment and the Kafka cluster
+        behind the profile's `schema`, so a model with a `+database` or `+schema` override would
+        enable, update or disable the feature on another environment's or cluster's topic.
         """
-        profile_schema = self.config.credentials.schema
-        if schema != profile_schema:
+        credentials = self.config.credentials
+        mismatches = [
+            f"{field} is '{actual}', not the profile's `{field}` ('{expected}')"
+            for field, actual, expected in (
+                ("database", database, credentials.database),
+                ("schema", schema, credentials.schema),
+            )
+            if actual != expected
+        ]
+        if mismatches:
             raise CompilationError(
-                f"`{feature}` is only supported on models in the profile's `schema` "
-                f"('{profile_schema}'), but this model's schema is '{schema}'. {feature} calls "
-                f"always target the Kafka cluster behind the profile's `schema` -- see "
+                f"`{feature}` is only supported on models in the profile's `database` and "
+                f"`schema`, but this model's {' and its '.join(mismatches)}. {feature} calls "
+                f"always target the environment and Kafka cluster the profile names -- see "
                 f"README.md#fine-grained-credentials."
             )
+
+    @available
+    def materialization_consumes(self, materialization: str, key: str) -> bool:
+        """Whether `materialization` consumes the dbt-confluent config `key`.
+
+        Gates the feature checks in `validate_materialization_config()` (Jinja), so a key a model
+        opted out with `ignore_unsupported_config` (belonging to the user's own macros) is never
+        validated as ours. A materialization dbt-confluent doesn't define is assumed to consume
+        it: `validate_materialization_config` doesn't police those either.
+        """
+        allowed = MATERIALIZATION_CONFIG_KEYS.get(materialization)
+        return allowed is None or key in allowed
 
     @classmethod
     def quote(cls, identifier: str) -> str:

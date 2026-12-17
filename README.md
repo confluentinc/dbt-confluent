@@ -114,8 +114,8 @@ you will need to provide additional credentials to use some of the more advanced
 - **UDFs**
   - Requires `cloud_api_key` & `cloud_api_secret` (created with `confluent api-key create --resource cloud`) to interact with the artifacts APIs.
 
-Whatever the credentials, Tableflow always targets the Kafka cluster behind your profile's `schema` (or `dbname`), so models using `tableflow`
-must live in that schema. A model whose `+schema` override points at another cluster fails with an error.
+Whatever the credentials, Tableflow always targets your profile's environment (`database`) and the Kafka cluster behind its `schema` (or `dbname`), so models using `tableflow`
+must live in that database and schema. A model whose `+database` or `+schema` override points elsewhere fails with an error.
 
 These keys are ignored when `global_api_key` is set - a Global API key always takes precedence if given.
 

@@ -128,7 +128,8 @@ def reconcile_lightning_table_config(
     existing lightning table, same rule as `tableflow`. Otherwise, on every run:
 
     - Not enabled -> enable it.
-    - Enabled, description differs -> update it (the only mutable field).
+    - Enabled, description differs -> update it (the only mutable field), warning if it is
+      DEGRADED once the update settles (the driver raises on FAILED).
     - Enabled, description matches -> nothing to do, except that a FAILED or DEGRADED phase
       is logged as a warning (`warn_lightning_table_unhealthy`); never a failure.
 
@@ -148,7 +149,7 @@ def reconcile_lightning_table_config(
 
 
 def warn_lightning_table_unhealthy(relation: BaseRelation, existing: RtceTopic) -> None:
-    """Warn (never fail the run) that a lightning table matching its config is FAILED/DEGRADED."""
+    """Warn (never fail the run) that a lightning table is FAILED/DEGRADED."""
     detail = existing.status.error_message or "no error message available"
     if existing.phase is RtcePhase.DEGRADED:
         message = (
@@ -232,13 +233,19 @@ def create_lightning_table(
 def update_lightning_table(
     handle: Connection, relation: BaseRelation, desired: LightningTableDesiredState
 ) -> None:
-    """Update the description of `relation`'s lightning table."""
+    """Update the description of `relation`'s lightning table, warning if it is DEGRADED after.
+
+    The driver waits until the table is queryable, which includes DEGRADED (a property of the
+    data feed, which a description change can't fix), and raises on FAILED.
+    """
     assert relation.identifier is not None
     logger.info(
         f"Updating lightning table description for {relation} -- this can take a few minutes."
     )
     try:
-        handle.get_rtce_api().update(relation.identifier, description=desired.description)
+        updated = handle.get_rtce_api().update(
+            relation.identifier, description=desired.description
+        )
     except RtceTopicNotFoundError as e:
         # Disabled between our GET and this call. Returning success would report a model whose
         # lightning table config was never applied, so fail and let the user sort it out.
@@ -251,6 +258,8 @@ def update_lightning_table(
         reraise_lightning_table_auth_error(e)
     except ConfluentSqlError as e:
         raise DbtDatabaseError(f"Error updating lightning table for {relation}: {e}") from e
+    if updated.phase is RtcePhase.DEGRADED:
+        warn_lightning_table_unhealthy(relation, updated)
 
 
 def reraise_lightning_table_auth_error(e: ProgrammingError) -> NoReturn:

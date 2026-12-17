@@ -107,14 +107,34 @@ class TestRequireCredentials:
 
 
 @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
-class TestRequireProfileSchema:
-    def test_model_in_profile_schema_allowed(self, feature):
-        adapter = adapter_for(GLOBAL)
-        adapter.require_profile_schema(feature, adapter.config.credentials.schema)
+class TestRequireProfileRelation:
+    def test_model_in_profile_database_and_schema_allowed(self, feature):
+        credentials = adapter_for(GLOBAL).config.credentials
+        adapter_for(GLOBAL).require_profile_relation(
+            feature, credentials.database, credentials.schema
+        )
 
     def test_model_in_other_schema_refused(self, feature):
         adapter = adapter_for(GLOBAL)
-        other_schema = f"not-{adapter.config.credentials.schema}"
+        credentials = adapter.config.credentials
+        other_schema = f"not-{credentials.schema}"
         with pytest.raises(CompilationError, match=other_schema) as excinfo:
-            adapter.require_profile_schema(feature, other_schema)
+            adapter.require_profile_relation(feature, credentials.database, other_schema)
         assert f"`{feature}`" in str(excinfo.value)
+        assert "database is" not in str(excinfo.value)
+
+    def test_model_in_other_database_refused(self, feature):
+        # The driver routes these calls by the connection's environment, so a `+database`
+        # override would otherwise touch the same-named topic in the profile's environment.
+        adapter = adapter_for(GLOBAL)
+        credentials = adapter.config.credentials
+        other_database = f"not-{credentials.database}"
+        with pytest.raises(CompilationError, match=other_database) as excinfo:
+            adapter.require_profile_relation(feature, other_database, credentials.schema)
+        assert f"`{feature}`" in str(excinfo.value)
+        assert "schema is" not in str(excinfo.value)
+
+    def test_both_mismatches_named(self, feature):
+        adapter = adapter_for(GLOBAL)
+        with pytest.raises(CompilationError, match="database is 'env-x'.*schema is 'lkc-x'"):
+            adapter.require_profile_relation(feature, "env-x", "lkc-x")

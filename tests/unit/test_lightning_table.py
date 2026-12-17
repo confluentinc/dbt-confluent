@@ -142,6 +142,19 @@ class TestReconcile:
         api.update.assert_called_once_with("my_table", description="new")
         api.enable.assert_not_called()
 
+    @pytest.mark.parametrize(("phase", "warns"), [("ACTIVE", False), ("DEGRADED", True)])
+    def test_update_warns_when_it_settles_degraded(self, handle, api, rel, logger, phase, warns):
+        # The driver's update() waits for ACTIVE *or* DEGRADED and returns the topic; a
+        # DEGRADED one must still warn, as an unchanged description would.
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic("old")
+        api.update.return_value = make_rtce_topic("new", phase=phase, error_message="lagging")
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "new")
+        assert logger.warning.called is warns
+        if warns:
+            text = logger.warning.call_args.args[0]
+            assert "DEGRADED" in text and "lagging" in text and "Fix it." in text
+
     @pytest.mark.parametrize(
         ("phase", "warns"),
         [("ACTIVE", False), ("PENDING", False), ("FAILED", True), ("DEGRADED", True)],
