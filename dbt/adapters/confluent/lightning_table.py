@@ -127,11 +127,15 @@ def reconcile_lightning_table_config(
     No-op (no API calls at all) if `config` is falsy; removing the config never disables an
     existing lightning table, same rule as `tableflow`. Otherwise, on every run:
 
-    - Not enabled -> enable it.
+    - Not enabled -> enable it, warning if it is DEGRADED once the enable settles (it exists
+      and is queryable). Fails the run if it ends FAILED, or isn't queryable within the
+      driver's timeout.
     - Enabled, description differs -> update it (the only mutable field), warning if it is
-      DEGRADED once the update settles (the driver raises on FAILED).
+      DEGRADED once the update settles. Fails the run if it is FAILED: the driver raises,
+      and a change we can't confirm was applied isn't reported as success.
     - Enabled, description matches -> nothing to do, except that a FAILED or DEGRADED phase
-      is logged as a warning (`warn_lightning_table_unhealthy`); never a failure.
+      is logged as a warning (`warn_lightning_table_unhealthy`), never a failure: we changed
+      nothing, so the table's health isn't this run's to fail on.
 
     Calls the driver's `Connection` directly (no SQL statement, no cursor), bypassing
     `exception_handler`'s usual wrapping, so errors are wrapped here instead.
@@ -164,7 +168,7 @@ def require_lightning_table_scope(handle: Connection) -> None:
 
 
 def warn_lightning_table_unhealthy(relation: BaseRelation, existing: RtceTopic) -> None:
-    """Warn (never fail the run) that a lightning table is FAILED/DEGRADED."""
+    """Warn, without failing the run, that a lightning table is FAILED/DEGRADED."""
     detail = existing.status.error_message or "no error message available"
     if existing.phase is RtcePhase.DEGRADED:
         message = (
@@ -207,10 +211,14 @@ def disable_lightning_table(handle: Connection, relation: BaseRelation) -> None:
 def create_lightning_table(
     handle: Connection, relation: BaseRelation, desired: LightningTableDesiredState
 ) -> None:
-    """Enable a lightning table on `relation` with `desired`."""
+    """Enable a lightning table on `relation` with `desired`, warning if it is DEGRADED after.
+
+    The driver waits until the table is queryable, which includes DEGRADED (a property of the
+    data feed: the table exists and can be queried), and raises on FAILED.
+    """
     assert relation.identifier is not None
     table_name = relation.identifier
-    # Blocks (by default) until ACTIVE, up to 300s -- worth logging at info, not debug.
+    # Blocks (by default) until queryable, up to 300s -- worth logging at info, not debug.
     logger.info(f"Enabling lightning table for {relation} -- this can take a few minutes.")
 
     def enable() -> RtceTopic:
@@ -228,7 +236,7 @@ def create_lightning_table(
             return f"GET failed: {e}"
 
     try:
-        retry_enable_while_exists(
+        enabled = retry_enable_while_exists(
             enable, RtceTopicAlreadyExistsError, describe_current, "Lightning table", relation
         )
     except RtceTopicAlreadyExistsError as e:
@@ -243,6 +251,8 @@ def create_lightning_table(
         reraise_lightning_table_auth_error(e)
     except ConfluentSqlError as e:
         raise DbtDatabaseError(f"Error enabling lightning table for {relation}: {e}") from e
+    if enabled.phase is RtcePhase.DEGRADED:
+        warn_lightning_table_unhealthy(relation, enabled)
 
 
 def update_lightning_table(
