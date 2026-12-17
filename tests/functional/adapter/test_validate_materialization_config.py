@@ -40,6 +40,18 @@ OVERRIDDEN_CONFIG_VIEW = """
 select 1 as id
 """
 
+# A `lightning_table` value meant for the user's own macro, opted out on a view (which doesn't
+# consume it): dbt-confluent must not validate it as its own. Its unknown key would fail
+# `lightning_table` validation, as would a Flink-only profile's credentials check.
+IGNORED_FEATURE_CONFIG_VIEW = """
+{{ config(
+    materialized='view',
+    lightning_table={'my_own_key': 'x'},
+    ignore_unsupported_config=['lightning_table'],
+) }}
+select 1 as id
+"""
+
 MODELS_YML = """
 models:
   - name: bad_config_table
@@ -61,6 +73,7 @@ class TestValidateMaterializationConfig(ConfluentFixtures):
         return {
             "bad_config_table.sql": BAD_CONFIG_TABLE,
             "overridden_config_view.sql": OVERRIDDEN_CONFIG_VIEW,
+            "ignored_feature_config_view.sql": IGNORED_FEATURE_CONFIG_VIEW,
             "models.yml": MODELS_YML,
         }
 
@@ -80,6 +93,13 @@ class TestValidateMaterializationConfig(ConfluentFixtures):
     def test_ignore_unsupported_config_lets_the_run_through(self, project, run_dbt_results):
         result = get_result_by_name(run_dbt_results, "overridden_config_view")
         assert result is not None, "overridden_config_view not found in results"
+        assert result.status.name == "Success", (
+            f"Expected a successful run but got status '{result.status.name}': {result.message}"
+        )
+
+    def test_ignored_feature_config_is_not_validated(self, project, run_dbt_results):
+        result = get_result_by_name(run_dbt_results, "ignored_feature_config_view")
+        assert result is not None, "ignored_feature_config_view not found in results"
         assert result.status.name == "Success", (
             f"Expected a successful run but got status '{result.status.name}': {result.message}"
         )

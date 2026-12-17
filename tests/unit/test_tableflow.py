@@ -25,7 +25,7 @@ from confluent_sql.exceptions import (
 )
 from dbt_common.exceptions import CompilationError, DbtDatabaseError
 
-from dbt.adapters.confluent import tableflow
+from dbt.adapters.confluent import control_plane, tableflow
 from tests.unit._helpers import make_topic
 from tests.unit._helpers import relation as make_relation
 
@@ -607,7 +607,7 @@ class TestEnsureTableflowConfig:
         """A create right after a confirmed-absent check can hit a stale record that is
         still being torn down; the create is retried and succeeds once it's gone."""
         monkeypatch.setattr(
-            tableflow, "sleep_with_backoff", lambda timeout, started_at: iter(range(5))
+            control_plane, "sleep_with_backoff", lambda timeout, started_at: iter(range(5))
         )
         enabled = make_topic()
         handle.get_tableflow_api().enable.side_effect = [
@@ -624,7 +624,7 @@ class TestEnsureTableflowConfig:
         self, handle, rel, monkeypatch
     ):
         monkeypatch.setattr(
-            tableflow, "sleep_with_backoff", lambda timeout, started_at: iter(range(2))
+            control_plane, "sleep_with_backoff", lambda timeout, started_at: iter(range(2))
         )
         err = TableflowTopicAlreadyExistsError("already enabled", table_name="my_table")
         handle.get_tableflow_api().enable.side_effect = err

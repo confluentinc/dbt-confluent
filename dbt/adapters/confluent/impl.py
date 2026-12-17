@@ -30,7 +30,7 @@ from dbt.adapters.contracts.relation import Policy, RelationConfig
 from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.sql import SQLAdapter
 
-from . import function_artifacts, functions, tableflow
+from . import function_artifacts, functions, lightning_table, tableflow
 from .catalog import query_catalog_rows
 from .column_types import castable_type, reject_supplied_constructed_columns
 from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
@@ -58,11 +58,11 @@ _UNIVERSAL_CONFIG_KEYS = frozenset(
 )
 
 # Config keys that only make sense for a materialization backed by a real
-# Kafka topic -- a live topic to distribute across partitions or materialize
-# via Tableflow. Every materialization except `view` owns one, and every one
-# of them supports both keys identically -- there is no case where one
-# applies but not the other.
-_KAFKA_BACKED_CONFIG_KEYS = frozenset({"distributed_by", "tableflow"})
+# Kafka topic -- a live topic to distribute across partitions, or to enable
+# Tableflow or a lightning table on. Every materialization except `view` owns
+# one, and every one of them supports all of these keys identically -- there
+# is no case where one applies but not another.
+_KAFKA_BACKED_CONFIG_KEYS = frozenset({"distributed_by", "tableflow", "lightning_table"})
 
 MATERIALIZATION_CONFIG_KEYS: dict[str, frozenset[str]] = {
     "table": _UNIVERSAL_CONFIG_KEYS | _KAFKA_BACKED_CONFIG_KEYS | {"on_schema_drift"},
@@ -230,27 +230,60 @@ class ConfluentAdapter(SQLAdapter):
             raise CompilationError(
                 "`tableflow` needs credentials that can use the Tableflow API. Set "
                 "`auth: oauth`, or add `global_api_key`/`global_api_secret`, or add "
-                "`tableflow_api_key`/`tableflow_api_secret` together with "
-                "`database_kafka_cluster_id` (the `lkc-...` id of the `schema` cluster) to "
+                "`tableflow_api_key`/`tableflow_api_secret` together with either "
+                "`database_kafka_cluster_id` (the `lkc-...` id of the `schema` cluster) or "
+                "`cloud_api_key`/`cloud_api_secret` (so the cluster id can be looked up) to "
                 "your profile -- see README.md#fine-grained-credentials."
             )
 
     @available
-    def require_tableflow_schema(self, schema: str) -> None:
-        """Raise before any Tableflow call if the model isn't in the profile's `schema`.
-
-        The driver aims every Tableflow call at the Kafka cluster behind the profile's
-        `schema`, so a model with a `+schema` override would enable Tableflow on the wrong
-        cluster.
-        """
-        profile_schema = self.config.credentials.schema
-        if schema != profile_schema:
+    def require_lightning_table_credentials(self) -> None:
+        """Raise before any lightning table call if the profile can't make one."""
+        if not self.config.credentials.can_use_lightning_table:
             raise CompilationError(
-                f"`tableflow` is only supported on models in the profile's `schema` "
-                f"('{profile_schema}'), but this model's schema is '{schema}'. Tableflow calls "
-                f"always target the Kafka cluster behind the profile's `schema` -- see "
+                "`lightning_table` needs credentials that can use the lightning table API. Set "
+                "`auth: oauth`, or add `global_api_key`/`global_api_secret` or "
+                "`cloud_api_key`/`cloud_api_secret` to your profile -- see "
+                "README.md#fine-grained-credentials."
+            )
+
+    @available
+    def require_profile_relation(self, feature: str, database: str, schema: str) -> None:
+        """Raise before any `feature` (`tableflow` / `lightning_table`) call if the model isn't
+        in the profile's `database` (environment) and `schema` (Kafka cluster).
+
+        The driver aims every such call at the connection's environment and the Kafka cluster
+        behind the profile's `schema`, so a model with a `+database` or `+schema` override would
+        enable, update or disable the feature on another environment's or cluster's topic.
+        """
+        credentials = self.config.credentials
+        mismatches = [
+            f"{field} is '{actual}', not the profile's `{field}` ('{expected}')"
+            for field, actual, expected in (
+                ("database", database, credentials.database),
+                ("schema", schema, credentials.schema),
+            )
+            if actual != expected
+        ]
+        if mismatches:
+            raise CompilationError(
+                f"`{feature}` is only supported on models in the profile's `database` and "
+                f"`schema`, but this model's {' and its '.join(mismatches)}. {feature} calls "
+                f"always target the environment and Kafka cluster the profile names -- see "
                 f"README.md#fine-grained-credentials."
             )
+
+    @available
+    def materialization_consumes(self, materialization: str, key: str) -> bool:
+        """Whether `materialization` consumes the dbt-confluent config `key`.
+
+        Gates the feature checks in `validate_materialization_config()` (Jinja), so a key a model
+        opted out with `ignore_unsupported_config` (belonging to the user's own macros) is never
+        validated as ours. A materialization dbt-confluent doesn't define is assumed to consume
+        it: `validate_materialization_config` doesn't police those either.
+        """
+        allowed = MATERIALIZATION_CONFIG_KEYS.get(materialization)
+        return allowed is None or key in allowed
 
     @classmethod
     def quote(cls, identifier: str) -> str:
@@ -619,7 +652,7 @@ class ConfluentAdapter(SQLAdapter):
         """Disable Tableflow on `relation`'s backing Kafka topic if currently enabled.
 
         Only ever called by a Jinja caller that has already checked its own
-        `tableflow` config is set (see `disable_old_tableflow_before_drop` in
+        `tableflow` config is set (see `disable_old_enablements_before_drop` in
         helpers.sql) -- this method itself takes no config, on purpose: it
         can't know why it's being called, only what's true on the server
         right now, which is exactly what it's here to check.
@@ -640,6 +673,61 @@ class ConfluentAdapter(SQLAdapter):
         # Blocks (by default) until the topic is confirmed gone
         logger.info(f"Disabling Tableflow on {relation} before drop.")
         tableflow.disable_tableflow_topic(handle, relation)
+
+    @available
+    def validate_lightning_table_config(
+        self,
+        identifier: str | None,
+        lightning_table_config: object,
+        model_description: str | None,
+    ) -> None:
+        """Raise `CompilationError` if a truthy `lightning_table` config, or the model's name,
+        would be rejected by the lightning table API. Validation only, with no driver calls;
+        it runs before any DDL so a bad name or description can't leave a table behind."""
+        if not lightning_table_config:
+            return
+        lightning_table.validate_lightning_table_name(identifier)
+        lightning_table.LightningTableDesiredState.from_spec(
+            lightning_table_config, model_description
+        )
+
+    @available
+    def ensure_lightning_table_config(
+        self,
+        relation: BaseRelation,
+        lightning_table_config: object,
+        model_description: str | None,
+    ) -> None:
+        """Ensure `relation`'s backing Kafka topic reflects `config(lightning_table=...)`.
+
+        See `lightning_table.reconcile_lightning_table_config`; a thin wrapper providing the
+        live driver connection.
+        """
+        handle = self.connections.get_thread_handle()
+        lightning_table.reconcile_lightning_table_config(
+            handle, relation, lightning_table_config, model_description
+        )
+
+    @available
+    def require_lightning_table_scope(self) -> None:
+        """Raise before any DDL if the connection's cloud and region, which enabling a lightning
+        table needs, can't be determined. See `lightning_table.require_lightning_table_scope`."""
+        lightning_table.require_lightning_table_scope(self.connections.get_thread_handle())
+
+    @available
+    def disable_lightning_table_if_enabled(self, relation: BaseRelation) -> None:
+        """Disable the lightning table on `relation`'s backing Kafka topic if enabled.
+
+        Like `disable_tableflow_if_enabled`, takes no config on purpose: the Jinja caller has
+        already checked `lightning_table` is configured (`disable_old_enablements_before_drop`),
+        and this only checks what's true on the server. A silent no-op if never enabled.
+        """
+        handle = self.connections.get_thread_handle()
+        if lightning_table.probe_lightning_table_state(handle, relation) is None:
+            return
+        # Blocks (by default) until the table is confirmed gone
+        logger.info(f"Disabling lightning table on {relation} before drop.")
+        lightning_table.disable_lightning_table(handle, relation)
 
     def pre_model_hook(self, config: Mapping[str, Any]) -> None:
         """Reset this thread's deferred-cleanup registry.
