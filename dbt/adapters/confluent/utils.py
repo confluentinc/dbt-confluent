@@ -6,7 +6,7 @@ import agate
 from confluent_sql import Connection, Cursor
 from confluent_sql.exceptions import RequestTimeoutError
 from confluent_sql.statement import Phase, Statement
-from dbt_common.exceptions import DbtDatabaseError
+from dbt_common.exceptions import DbtDatabaseError, DbtRuntimeError
 
 logger = logging.getLogger(__name__)
 
@@ -88,17 +88,28 @@ def fetch_from_cursor(
 TIME_LIMIT_SETTING = "test_statement_timeout_secs"
 
 
+def validate_time_limit_secs(value: object) -> float:
+    """`value` as a time limit in seconds, or a DbtRuntimeError if it isn't a positive number.
+    Shared by the profile setting and a test's own `test_statement_timeout_secs` config."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise DbtRuntimeError(
+            f"`{TIME_LIMIT_SETTING}` must be a positive number of seconds, got {value!r}"
+        )
+    return value
+
+
 class StatementTimeLimitExceeded(DbtDatabaseError):
-    """A test statement didn't complete within the profile's time limit and was stopped. A
+    """A test statement didn't complete within its time limit and was stopped. A
     DbtDatabaseError, so dbt reports the test as an error, never as a pass or a failure."""
 
     def __init__(self, statement_name: str | None, limit_secs: float) -> None:
         super().__init__(
             f"Test statement '{statement_name}' did not complete within the time limit of "
             f"{limit_secs:g} s, so it was stopped. Raise the limit with the "
-            f"`{TIME_LIMIT_SETTING}` profile setting if the statement is just slow. Otherwise "
-            "the likely causes are a source the end bound doesn't cover (a table whose "
-            "connector isn't a Confluent-native one, such as `faker`), a table the model names "
+            f"`{TIME_LIMIT_SETTING}` profile setting, or, for a data test, on the test itself, "
+            "if the statement is just slow. Otherwise the likely causes are a large table read "
+            "by a data test, a source the end bound doesn't cover (a table whose connector "
+            "isn't a Confluent-native one, such as `faker`), a table a unit-tested model names "
             "literally instead of through `ref` or `source`, or a UDF's start-up (about 45 s) "
             "on a slow compute pool."
         )

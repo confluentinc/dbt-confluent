@@ -35,7 +35,11 @@ from .catalog import query_catalog_rows
 from .column_types import castable_type, reject_supplied_constructed_columns
 from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
-from .execution_mode import query_execution_mode, select_query_execution_mode
+from .execution_mode import (
+    data_test_execution_mode,
+    query_execution_mode,
+    select_query_execution_mode,
+)
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
 from .option_values import option_values_match
@@ -378,6 +382,7 @@ class ConfluentAdapter(SQLAdapter):
         statement_properties: dict[str, str | int | bool] | None = None,
         read_to_completion: bool = False,
         time_limited: bool = False,
+        time_limit_secs: float | None = None,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         return self.connections.execute(
             sql=sql,
@@ -391,6 +396,7 @@ class ConfluentAdapter(SQLAdapter):
             statement_properties=statement_properties,
             read_to_completion=read_to_completion,
             time_limited=time_limited,
+            time_limit_secs=time_limit_secs,
         )
 
     @available
@@ -426,6 +432,12 @@ class ConfluentAdapter(SQLAdapter):
             node.config.get("materialized"), node.config.get("execution_mode")
         )
         return query_execution_mode(mode or self.config.credentials.execution_mode)
+
+    @available
+    def get_data_test_execution_mode(self, execution_mode: str | None) -> str:
+        """The execution mode a data test runs in: always `snapshot`. See
+        `execution_mode.data_test_execution_mode`."""
+        return data_test_execution_mode(execution_mode)
 
     @available
     def drop_materialized_table(self, relation: BaseRelation) -> None:

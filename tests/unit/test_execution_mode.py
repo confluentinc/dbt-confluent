@@ -10,6 +10,7 @@ from confluent_sql.execution_mode import ExecutionMode
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.confluent.execution_mode import (
+    data_test_execution_mode,
     query_execution_mode,
     select_query_execution_mode,
 )
@@ -128,3 +129,21 @@ class TestGetUnitTestExecutionMode:
 
         with pytest.raises(DbtRuntimeError, match=TESTED_NODE_ID):
             adapter.get_unit_test_execution_mode(TESTED_NODE_ID)
+
+
+class TestDataTestExecutionMode:
+    @pytest.mark.parametrize("configured", [None, "snapshot"])
+    def test_unset_and_snapshot_run_in_snapshot(self, configured: str | None) -> None:
+        assert data_test_execution_mode(configured) == "snapshot"
+
+    @pytest.mark.parametrize("configured", ["streaming_query", "snapshot_ddl", "bogus"])
+    def test_any_other_value_is_refused_naming_it(self, configured: str) -> None:
+        with pytest.raises(DbtRuntimeError, match=configured) as excinfo:
+            data_test_execution_mode(configured)
+
+        assert "snapshot only" in str(excinfo.value)
+
+    def test_the_adapter_method_ignores_the_profiles_mode(self) -> None:
+        adapter = ConfluentAdapter.__new__(ConfluentAdapter)
+
+        assert adapter.get_data_test_execution_mode(None) == "snapshot"

@@ -11,6 +11,8 @@
 -- stopped, and the test errors, if it isn't complete by then.
 -- `read_to_completion` (with `fetch_result`) reads every row of a bounded statement until the
 -- driver reports end of results, instead of polling for a fixed time. It implies `time_limited`.
+-- `time_limit_secs` replaces the profile's limit for this statement (needs one of the two above).
+-- Unlike `compute_pool_id` it is not read from the config here: a materialization passes it.
 {%- macro statement(
   name=None,
   fetch_result=False,
@@ -23,7 +25,8 @@
   compute_pool_id=None,
   statement_properties=None,
   read_to_completion=False,
-  time_limited=False
+  time_limited=False,
+  time_limit_secs=None
 ) -%}
   {%- if execute: -%}
     {%- set compiled_code = caller() -%}
@@ -39,7 +42,7 @@
       {% if compute_pool_id is none %}
         {% set compute_pool_id = config.get("compute_pool_id", None) %}
       {% endif %}
-      {%- set res, table = adapter.execute(compiled_code, auto_begin=auto_begin, fetch=fetch_result, execution_mode=execution_mode, limit=limit, hidden=hidden, statement_name=statement_name, compute_pool_id=compute_pool_id, statement_properties=statement_properties, read_to_completion=read_to_completion, time_limited=time_limited) -%}
+      {%- set res, table = adapter.execute(compiled_code, auto_begin=auto_begin, fetch=fetch_result, execution_mode=execution_mode, limit=limit, hidden=hidden, statement_name=statement_name, compute_pool_id=compute_pool_id, statement_properties=statement_properties, read_to_completion=read_to_completion, time_limited=time_limited, time_limit_secs=time_limit_secs) -%}
     {%- elif language == 'python' -%}
       {%- set res = submit_python_job(model, compiled_code) -%}
       {#-- TODO: What should table be for python models? --#}

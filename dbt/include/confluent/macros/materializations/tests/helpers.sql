@@ -1,23 +1,16 @@
-{# In Flink streaming mode, count(*) over an empty result set returns 0 rows
-   instead of 1 row with value 0 (unlike batch SQL). dbt-core expects exactly
-   1 row with 3 columns. We work around this by wrapping the aggregation in a
-   UNION ALL with a zero-failures fallback row, then re-aggregating with SUM
-   so exactly 1 row is always produced. #}
+{# Data tests run in snapshot, where a global aggregate over empty input still returns exactly
+   one row (unlike a streaming query, which returns none). dbt-core expects exactly 1 row with
+   3 columns, so no fallback row is needed. The coalesce keeps a `fail_calc` such as `sum(x)`,
+   which is NULL over empty input, from reaching dbt-core's `failures: int`. #}
 {% macro confluent__get_test_sql(main_sql, fail_calc, warn_if, error_if, limit) -%}
     select
-      coalesce(sum(failures), 0) as failures,
-      coalesce(sum(failures), 0) {{ warn_if | replace("!=", "<>") }} as should_warn,
-      coalesce(sum(failures), 0) {{ error_if | replace("!=", "<>") }} as should_error
+      coalesce({{ fail_calc }}, 0) as failures,
+      coalesce({{ fail_calc }}, 0) {{ warn_if | replace("!=", "<>") }} as should_warn,
+      coalesce({{ fail_calc }}, 0) {{ error_if | replace("!=", "<>") }} as should_error
     from (
-      select
-        {{ fail_calc }} as failures
-      from (
-        {{ main_sql }}
-        {{ "limit " ~ limit if limit != none }}
-      ) dbt_internal_test
-      union all
-      select cast(0 as bigint) as failures
-    ) dbt_internal_test_with_fallback
+      {{ main_sql }}
+      {{ "limit " ~ limit if limit != none }}
+    ) dbt_internal_test
 {%- endmacro %}
 
 {# dbt-core's get_fixture_sql calls this hook while rendering a `dict` or `csv` fixture's rows; a
