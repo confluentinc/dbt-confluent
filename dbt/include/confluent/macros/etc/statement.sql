@@ -7,6 +7,10 @@
 -- `statement_properties` lets a model set Flink SET-style statement properties (e.g.
 -- `sql.tables.scan.idle-timeout`); passed straight through to the driver, which validates
 -- and rejects driver-owned reserved keys itself.
+-- `time_limited` holds the statement to the profile's `test_statement_timeout_secs`: it is
+-- stopped, and the test errors, if it isn't complete by then.
+-- `read_to_completion` (with `fetch_result`) reads every row of a bounded statement until the
+-- driver reports end of results, instead of polling for a fixed time. It implies `time_limited`.
 {%- macro statement(
   name=None,
   fetch_result=False,
@@ -17,7 +21,9 @@
   hidden=False,
   statement_name=None,
   compute_pool_id=None,
-  statement_properties=None
+  statement_properties=None,
+  read_to_completion=False,
+  time_limited=False
 ) -%}
   {%- if execute: -%}
     {%- set compiled_code = caller() -%}
@@ -33,7 +39,7 @@
       {% if compute_pool_id is none %}
         {% set compute_pool_id = config.get("compute_pool_id", None) %}
       {% endif %}
-      {%- set res, table = adapter.execute(compiled_code, auto_begin=auto_begin, fetch=fetch_result, execution_mode=execution_mode, limit=limit, hidden=hidden, statement_name=statement_name, compute_pool_id=compute_pool_id, statement_properties=statement_properties) -%}
+      {%- set res, table = adapter.execute(compiled_code, auto_begin=auto_begin, fetch=fetch_result, execution_mode=execution_mode, limit=limit, hidden=hidden, statement_name=statement_name, compute_pool_id=compute_pool_id, statement_properties=statement_properties, read_to_completion=read_to_completion, time_limited=time_limited) -%}
     {%- elif language == 'python' -%}
       {%- set res = submit_python_job(model, compiled_code) -%}
       {#-- TODO: What should table be for python models? --#}

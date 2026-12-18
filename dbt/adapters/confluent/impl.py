@@ -35,6 +35,7 @@ from .catalog import query_catalog_rows
 from .column_types import castable_type, reject_supplied_constructed_columns
 from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
+from .execution_mode import query_execution_mode, select_query_execution_mode
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
 from .option_values import option_values_match
@@ -375,6 +376,8 @@ class ConfluentAdapter(SQLAdapter):
         statement_name: str | None = None,
         compute_pool_id: str | None = None,
         statement_properties: dict[str, str | int | bool] | None = None,
+        read_to_completion: bool = False,
+        time_limited: bool = False,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         return self.connections.execute(
             sql=sql,
@@ -386,7 +389,43 @@ class ConfluentAdapter(SQLAdapter):
             statement_name=statement_name,
             compute_pool_id=compute_pool_id,
             statement_properties=statement_properties,
+            read_to_completion=read_to_completion,
+            time_limited=time_limited,
         )
+
+    @available
+    def select_query_execution_mode(
+        self, materialized: str | None, execution_mode: str | None
+    ) -> str | None:
+        """The execution mode the SELECT of a model of this `materialized` runs in, or
+        `execution_mode` (the model's config, or None for the profile's) for a materialization
+        that doesn't decide it. See `execution_mode.select_query_execution_mode`."""
+        return select_query_execution_mode(materialized, execution_mode)
+
+    @available
+    def get_unit_test_execution_mode(self, tested_node_unique_id: str) -> str:
+        """The execution mode a unit test of the model `tested_node_unique_id` runs in: the one
+        its materialization runs its SELECT in, else the model's `execution_mode` config, else the
+        profile's. Always a query mode: a DDL mode maps to its query mode.
+
+        The unit test node is built with a fresh config and a cut-down manifest, so the tested
+        model comes from the full manifest dbt registers on the adapter as its macro resolver.
+
+        Raises:
+            DbtRuntimeError: if the full manifest isn't available, or has no such node. The
+                profile's mode is not a safe guess: the two modes give different answers.
+        """
+        nodes = getattr(self.get_macro_resolver(), "nodes", None)
+        node = nodes.get(tested_node_unique_id) if nodes is not None else None
+        if node is None:
+            raise DbtRuntimeError(
+                f"Couldn't find the tested model '{tested_node_unique_id}' in the manifest, so "
+                "its materialization, which decides the unit test's execution mode, is unknown."
+            )
+        mode = select_query_execution_mode(
+            node.config.get("materialized"), node.config.get("execution_mode")
+        )
+        return query_execution_mode(mode or self.config.credentials.execution_mode)
 
     @available
     def drop_materialized_table(self, relation: BaseRelation) -> None:
@@ -846,7 +885,7 @@ class ConfluentAdapter(SQLAdapter):
 
     @available
     def get_tested_model_columns(
-        self, main_sql: str, expect_columns: list[str]
+        self, main_sql: str, expect_columns: list[str], execution_mode: str | None = None
     ) -> list[ConfluentColumn]:
         """The tested model's columns, from one dry run of the unit test's `main_sql`.
 
@@ -863,9 +902,10 @@ class ConfluentAdapter(SQLAdapter):
                 `expect_columns` column whose type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
-        # The profile's mode, the one unit.sql runs `main_sql` in: a model that only works in
-        # streaming mode (a UDF call, for example) can't be planned as a snapshot.
-        schema = self.connections.dry_run_schema(main_sql)
+        # The mode unit.sql runs `main_sql` in (`execution_mode`; the profile's if None): a model
+        # that only works in streaming mode (a UDF call, for example) can't be planned as a
+        # snapshot.
+        schema = self.connections.dry_run_schema(main_sql, execution_mode=execution_mode)
         if schema is None:
             raise DbtDatabaseError(
                 f"The dry run of the unit test's query reported no columns: {main_sql}"
