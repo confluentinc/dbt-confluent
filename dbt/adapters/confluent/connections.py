@@ -1,6 +1,7 @@
 import contextvars
 import dataclasses
 import logging
+import math
 import re
 import threading
 import time
@@ -21,7 +22,7 @@ from confluent_sql.exceptions import (
     StatementNotFoundError,
 )
 from confluent_sql.execution_mode import ExecutionMode
-from confluent_sql.statement import Schema
+from confluent_sql.statement import Phase, Schema
 from dbt_common.events.contextvars import get_node_info
 from dbt_common.events.functions import fire_event
 from dbt_common.exceptions import (
@@ -287,10 +288,6 @@ def _explain_connect_failure(e: Exception) -> FailedToConnectError | None:
 _TRANSACTION_CONTROL_SQL = re.compile(r"\s*(?:commit|begin)\s*;?\s*", re.IGNORECASE)
 
 
-# What the driver's OperationalError says when `Cursor.execute`'s `timeout` runs out.
-SUBMISSION_TIMED_OUT = "statement submission timed out"
-
-
 # How long a time-limited statement runs before a warning that it is slow, if its limit is longer.
 SLOW_STATEMENT_WARNING_SECS = 300
 
@@ -338,6 +335,23 @@ def _check_time_left_to_retry(deadline: float | None, backoff: float, error: Exc
         raise _NoTimeLeftToRetry() from error
 
 
+def _ran_out_of_time(cursor: Cursor, deadline: float) -> bool:
+    """Whether an `execute` that failed did so by running out of time: `deadline` has passed and
+    the statement, as the driver last saw it, was still on its way to being ready.
+
+    The driver's readiness wait ends no earlier than `deadline` (its timeout is rounded up), so
+    its timing out always passes the first check. The phase tells a timeout from a statement
+    the driver found FAILED or DEGRADED after the deadline, which raises the same type of error.
+    No statement means the submission itself failed.
+    """
+    statement = cursor.statement
+    return (
+        time.monotonic() >= deadline
+        and statement is not None
+        and statement.phase in (Phase.PENDING, Phase.RUNNING)
+    )
+
+
 def _execute_query_with_retry(
     cursor: "confluent_sql.Cursor",
     sql: str,
@@ -367,15 +381,15 @@ def _execute_query_with_retry(
     passed through to the driver as Flink SET-style statement properties.
 
     deadline: if provided (a `time.monotonic()` time), it bounds every attempt and the backoffs
-    between them: each attempt's readiness wait in the driver is capped at the time left, in
-    whole seconds (the driver's own default otherwise). Running out of it raises the driver's
-    "Statement submission timed out" OperationalError, which is never retried. A retryable
-    failure whose backoff would reach the deadline raises _NoTimeLeftToRetry instead of
-    retrying.
+    between them: each attempt's readiness wait in the driver is capped at the time left,
+    rounded up to whole seconds so it never ends before the deadline (the driver's own default
+    otherwise). Running out of it raises an OperationalError, which isn't one this retries. A
+    retryable failure whose backoff would reach the deadline raises _NoTimeLeftToRetry instead
+    of retrying.
     """
     # The driver's own default for the wait, kept when no limit is given.
     timeout_kwargs = (
-        {} if deadline is None else {"timeout": max(1, int(deadline - time.monotonic()))}
+        {} if deadline is None else {"timeout": max(1, math.ceil(deadline - time.monotonic()))}
     )
     try:
         cursor.execute(
@@ -443,8 +457,7 @@ def _execute_query_with_retry(
         # them with a 409 too, and keying off the status would misreport (and
         # mis-budget) them as a name-reuse race.
         msg = str(e).lower()
-        if "table already exists" in msg or SUBMISSION_TIMED_OUT in msg:
-            # The latter is the time limit running out: retrying would only exceed it.
+        if "table already exists" in msg:
             raise
         if "schema registry subject" in msg and (
             "doesn't match" in msg or "does not match" in msg
@@ -814,7 +827,7 @@ class ConfluentConnectionManager(SQLConnectionManager):
                 # The attempt that failed left nothing running to stop.
                 raise StatementTimeLimitExceeded(statement_name, limit_secs or 0) from e.__cause__
             except OperationalError as e:
-                if deadline is None or SUBMISSION_TIMED_OUT not in str(e).lower():
+                if deadline is None or not _ran_out_of_time(cursor, deadline):
                     raise
                 stop_statement_best_effort(cursor)
                 raise StatementTimeLimitExceeded(statement_name, limit_secs or 0) from e

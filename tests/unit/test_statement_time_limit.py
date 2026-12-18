@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from confluent_sql.exceptions import ComputePoolExhaustedError, OperationalError
+from confluent_sql.statement import Phase
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.confluent.connections import (
@@ -18,7 +19,6 @@ from dbt.adapters.confluent.utils import StatementTimeLimitExceeded
 from dbt.adapters.contracts.connection import AdapterResponse
 from tests.unit._helpers import make_credentials
 
-TIMED_OUT = OperationalError("Statement submission timed out after 30 seconds")
 LIMIT_SECS = 42
 # The backoff before the first retry of a compute-pool exhaustion or a 409.
 FIRST_BACKOFF_SECS = 3
@@ -73,22 +73,15 @@ class TestExecuteTimeout:
 
         assert "timeout" not in cursor.execute.call_args.kwargs
 
-    def test_the_time_left_reaches_the_driver_in_whole_seconds(self, clock: FakeClock) -> None:
+    @pytest.mark.parametrize(("time_left", "timeout"), [(29.6, 30), (29.0, 29)])
+    def test_the_time_left_reaches_the_driver_rounded_up_so_it_never_stops_early(
+        self, clock: FakeClock, time_left: float, timeout: int
+    ) -> None:
         cursor = MagicMock()
 
-        run(cursor, deadline=clock.now + 29.6)
+        run(cursor, deadline=clock.now + time_left)
 
-        assert cursor.execute.call_args.kwargs["timeout"] == 29
-
-    def test_a_submission_timeout_is_not_retried(self, clock: FakeClock) -> None:
-        cursor = MagicMock()
-        cursor.execute.side_effect = TIMED_OUT
-
-        with pytest.raises(OperationalError, match="timed out"):
-            run(cursor, deadline=clock.now + 30)
-
-        assert cursor.execute.call_count == 1
-        cursor.delete_statement.assert_not_called()
+        assert cursor.execute.call_args.kwargs["timeout"] == timeout
 
     def test_a_retry_gets_only_the_time_the_failed_attempt_and_backoff_left(
         self, clock: FakeClock
@@ -146,34 +139,91 @@ def manager_with_cursor(cursor: MagicMock) -> ConfluentConnectionManager:
     return manager
 
 
+# Deliberately not the driver's timeout message: telling a timeout apart mustn't depend on it.
+EXECUTE_ERROR = "the readiness wait ended"
+
+
+def cursor_failing_at(clock: FakeClock, when: float, phase: Phase | None) -> MagicMock:
+    """A cursor whose `execute` raises an OperationalError at time `when`, the driver having last
+    seen the statement in `phase` (None: the submission failed, so there is no statement)."""
+    cursor = MagicMock()
+    cursor.statement = None if phase is None else MagicMock(phase=phase)
+
+    def fail(*_: Any, **__: Any) -> None:
+        clock.now = when
+        raise OperationalError(EXECUTE_ERROR)
+
+    cursor.execute.side_effect = fail
+    return cursor
+
+
 class TestAddQueryDeadline:
-    def test_a_timed_out_statement_is_stopped_and_raises_the_time_limit_error(self) -> None:
-        cursor = MagicMock()
-        cursor.execute.side_effect = TIMED_OUT
+    @pytest.mark.parametrize("phase", [Phase.PENDING, Phase.RUNNING])
+    def test_a_statement_not_ready_by_the_deadline_is_stopped_and_raises_the_time_limit_error(
+        self, clock: FakeClock, phase: Phase
+    ) -> None:
+        deadline = clock.now + LIMIT_SECS
+        cursor = cursor_failing_at(clock, deadline, phase)
         manager = manager_with_cursor(cursor)
 
         with pytest.raises(StatementTimeLimitExceeded, match="dbt-stmt") as excinfo:
             manager.add_query(
-                "SELECT 1",
-                statement_name="dbt-stmt",
-                deadline=time.monotonic() + LIMIT_SECS,
-                limit_secs=LIMIT_SECS,
+                "SELECT 1", statement_name="dbt-stmt", deadline=deadline, limit_secs=LIMIT_SECS
             )
 
         assert cursor.execute.call_count == 1  # never retried
         cursor.stop_statement.assert_called_once_with(wait_for_stopped=False)
         assert f"{LIMIT_SECS} s" in str(excinfo.value)
 
-    def test_a_failing_stop_is_swallowed(self) -> None:
-        cursor = MagicMock()
-        cursor.execute.side_effect = TIMED_OUT
+    @pytest.mark.parametrize("phase", [Phase.FAILED, Phase.DEGRADED])
+    def test_a_statement_found_broken_after_the_deadline_is_not_a_time_limit_error(
+        self, clock: FakeClock, phase: Phase
+    ) -> None:
+        deadline = clock.now + LIMIT_SECS
+        cursor = cursor_failing_at(clock, deadline + 0.5, phase)
+        manager = manager_with_cursor(cursor)
+
+        with pytest.raises(DbtRuntimeError) as excinfo:
+            manager.add_query("SELECT 1", deadline=deadline, limit_secs=LIMIT_SECS)
+
+        assert not isinstance(excinfo.value, StatementTimeLimitExceeded)
+        assert EXECUTE_ERROR in str(excinfo.value)
+        cursor.stop_statement.assert_not_called()
+
+    def test_an_error_before_the_deadline_is_not_a_time_limit_error(
+        self, clock: FakeClock
+    ) -> None:
+        deadline = clock.now + LIMIT_SECS
+        cursor = cursor_failing_at(clock, deadline - 1, Phase.PENDING)
+        manager = manager_with_cursor(cursor)
+
+        with pytest.raises(DbtRuntimeError) as excinfo:
+            manager.add_query("SELECT 1", deadline=deadline, limit_secs=LIMIT_SECS)
+
+        assert not isinstance(excinfo.value, StatementTimeLimitExceeded)
+        assert EXECUTE_ERROR in str(excinfo.value)
+
+    def test_a_submission_that_failed_at_the_deadline_is_not_a_time_limit_error(
+        self, clock: FakeClock
+    ) -> None:
+        deadline = clock.now + LIMIT_SECS
+        cursor = cursor_failing_at(clock, deadline, phase=None)
+        manager = manager_with_cursor(cursor)
+
+        with pytest.raises(DbtRuntimeError) as excinfo:
+            manager.add_query("SELECT 1", deadline=deadline, limit_secs=LIMIT_SECS)
+
+        assert not isinstance(excinfo.value, StatementTimeLimitExceeded)
+        assert EXECUTE_ERROR in str(excinfo.value)
+
+    def test_a_failing_stop_is_swallowed(self, clock: FakeClock) -> None:
+        deadline = clock.now + 1
+        cursor = cursor_failing_at(clock, deadline, Phase.PENDING)
         cursor.stop_statement.side_effect = RuntimeError("gone")
         manager = manager_with_cursor(cursor)
 
         with pytest.raises(StatementTimeLimitExceeded):
-            manager.add_query(
-                "SELECT 1", statement_name="s", deadline=time.monotonic() + 1, limit_secs=1
-            )
+            manager.add_query("SELECT 1", statement_name="s", deadline=deadline, limit_secs=1)
 
     def test_running_out_of_time_to_retry_raises_the_time_limit_error(
         self, clock: FakeClock
@@ -195,23 +245,13 @@ class TestAddQueryDeadline:
         # The failed attempt left nothing running.
         cursor.stop_statement.assert_not_called()
 
-    def test_the_remaining_time_is_the_drivers_timeout(self) -> None:
+    def test_the_remaining_time_is_the_drivers_timeout(self, clock: FakeClock) -> None:
         cursor = MagicMock()
         manager = manager_with_cursor(cursor)
 
-        manager.add_query("SELECT 1", deadline=time.monotonic() + 100, limit_secs=100)
+        manager.add_query("SELECT 1", deadline=clock.now + 100, limit_secs=100)
 
         assert cursor.execute.call_args.kwargs["timeout"] == 100
-
-    def test_an_unrelated_operational_error_is_not_a_time_limit_error(self) -> None:
-        cursor = MagicMock()
-        cursor.execute.side_effect = OperationalError("table already exists")
-        manager = manager_with_cursor(cursor)
-
-        with pytest.raises(DbtRuntimeError) as excinfo:
-            manager.add_query("SELECT 1", deadline=time.monotonic() + 100, limit_secs=100)
-
-        assert not isinstance(excinfo.value, StatementTimeLimitExceeded)
 
 
 class TestExecuteTimeLimit:
