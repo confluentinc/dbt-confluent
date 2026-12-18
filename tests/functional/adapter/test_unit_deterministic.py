@@ -42,6 +42,15 @@ WATERMARK FOR ts AS ts
 
 NO_GIVEN_ROWS = "[]"
 
+# Well under the 600 s default, so a test whose bound has broken errors in minutes rather than
+# hanging for ten. Still room for a UDF's start-up (about 45 s) on a cold compute pool.
+FAIL_FAST_TIME_LIMIT_SECS = 120
+
+
+@pytest.fixture(scope="class")
+def dbt_profile_target(dbt_profile_target: dict[str, Any]) -> dict[str, Any]:
+    return {**dbt_profile_target, "test_statement_timeout_secs": FAIL_FAST_TIME_LIMIT_SECS}
+
 
 def unit_test_yml(name: str, model: str, given_rows: str, expect_rows: str, source: str = SOURCE):
     """One unit test of `model`, over `source` holding `given_rows`, expecting `expect_rows`."""
@@ -225,13 +234,17 @@ class TestUnitTestOfAModelCallingAUdf(FunctionFixtures):
 
 
 LITERAL_TABLE = "det_literal_table"
-LITERAL_TABLE_SQL = """
-{{ config(materialized='table') }}
-select cast(100 as bigint) as id  -- not LITERAL_GIVEN_ID
+# The literal table's one real row, which is not LITERAL_GIVEN_ID.
+LITERAL_TABLE_ID = 100
+LITERAL_TABLE_SQL = f"""
+{{{{ config(materialized='table') }}}}
+select cast({LITERAL_TABLE_ID} as bigint) as id
 """
 # The given row is the only one the test expects, but the model also reads the literal table's
 # row, which isn't given: the test fails on it, rather than hanging on an unbounded read.
 LITERAL_GIVEN_ID = 1
+# The colour codes dbt's unit test diff is rendered with.
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def reads_a_literal_table(relation_namespace: str) -> str:
@@ -267,6 +280,9 @@ class TestLiterallyNamedTableIsBounded(ConfluentFixtures):
         (result,) = run_unit_tests(expect_pass=False)
 
         assert result.status == "fail"
+        # The diff's only difference is the literal table's row, as an extra actual row.
+        diff = ANSI_ESCAPE.sub("", result.message or "")
+        assert f"+++,{LITERAL_TABLE_ID}" in diff, diff
 
 
 UNBOUNDABLE_SOURCE = "det_unboundable"
@@ -308,7 +324,7 @@ class TestTimeLimitErrors(ConfluentFixtures):
         }
 
     def test_errors_naming_the_statement_and_the_setting_and_stops_it(
-        self, project: TestProjInfo
+        self, project: TestProjInfo, relation_namespace: str
     ) -> None:
         run_dbt(["run", "--select", f"{SOURCE} {UNBOUNDABLE_SOURCE}"])
 
@@ -320,4 +336,7 @@ class TestTimeLimitErrors(ConfluentFixtures):
         assert f"{TIME_LIMIT_SECS} s" in message
         statement_name = re.search(r"Test statement '([^']+)'", message)
         assert statement_name, message
-        assert wait_for_terminal(project.adapter, statement_name.group(1)).phase.name == "STOPPED"
+        stopped = wait_for_terminal(project.adapter, statement_name.group(1))
+        assert stopped.phase.name == "STOPPED"
+        # The test query timed out, not a fixture INSERT: only it reads the unbounded table.
+        assert f"{relation_namespace}{UNBOUNDABLE_SOURCE}" in stopped.spec["statement"]
