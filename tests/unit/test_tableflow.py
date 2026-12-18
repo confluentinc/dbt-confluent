@@ -25,7 +25,7 @@ from confluent_sql.exceptions import (
 )
 from dbt_common.exceptions import CompilationError, DbtDatabaseError
 
-from dbt.adapters.confluent import tableflow
+from dbt.adapters.confluent import control_plane, tableflow
 from tests.unit._helpers import make_topic
 from tests.unit._helpers import relation as make_relation
 
@@ -58,8 +58,21 @@ class TestEnsureTableflowConfig:
         handle.get_tableflow_api().get.assert_not_called()
         handle.get_tableflow_api().enable.assert_not_called()
 
-    def test_empty_config_is_a_no_op(self, handle):
-        tableflow.reconcile_tableflow_config(handle, make_relation("t"), {})
+    @pytest.mark.parametrize(
+        ("config", "match"),
+        [
+            (False, "not supported yet.*reserved for turning"),
+            ({}, "empty mapping"),
+            (0, "must be a mapping"),
+            ("", "must be a mapping"),
+            ([], "must be a mapping"),
+        ],
+    )
+    def test_anything_but_a_positive_config_is_an_error_before_any_api_call(
+        self, handle, config, match
+    ):
+        with pytest.raises(CompilationError, match=match):
+            tableflow.reconcile_tableflow_config(handle, make_relation("t"), config)
         handle.get_tableflow_api().get.assert_not_called()
         handle.get_tableflow_api().enable.assert_not_called()
 
@@ -607,7 +620,7 @@ class TestEnsureTableflowConfig:
         """A create right after a confirmed-absent check can hit a stale record that is
         still being torn down; the create is retried and succeeds once it's gone."""
         monkeypatch.setattr(
-            tableflow, "sleep_with_backoff", lambda timeout, started_at: iter(range(5))
+            control_plane, "sleep_with_backoff", lambda timeout, started_at: iter(range(5))
         )
         enabled = make_topic()
         handle.get_tableflow_api().enable.side_effect = [
@@ -624,7 +637,7 @@ class TestEnsureTableflowConfig:
         self, handle, rel, monkeypatch
     ):
         monkeypatch.setattr(
-            tableflow, "sleep_with_backoff", lambda timeout, started_at: iter(range(2))
+            control_plane, "sleep_with_backoff", lambda timeout, started_at: iter(range(2))
         )
         err = TableflowTopicAlreadyExistsError("already enabled", table_name="my_table")
         handle.get_tableflow_api().enable.side_effect = err

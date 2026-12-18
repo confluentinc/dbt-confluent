@@ -6,11 +6,42 @@ import agate
 from confluent_sql import Connection, Cursor
 from confluent_sql.exceptions import RequestTimeoutError
 from confluent_sql.statement import Phase, Statement
-from dbt_common.exceptions import DbtDatabaseError
+from dbt_common.exceptions import CompilationError, DbtDatabaseError
 
 logger = logging.getLogger(__name__)
 
 _BATCH_SIZE = 1000
+
+
+_FEATURE_LABELS = {"tableflow": "Tableflow", "lightning_table": "lightning tables"}
+
+
+def require_positive_feature_config(feature: str, value: object) -> None:
+    """Reject a `tableflow` / `lightning_table` config that reads as "off".
+
+    dbt-confluent can currently only turn these features on, never off, so a model's config for
+    each is either absent (`None`, which callers skip before getting here) or a positive block.
+    `false` is reserved for turning the feature off in a future release, so it is refused now
+    rather than accepted as a silent no-op that would change meaning later. `{}` configures
+    nothing and is just as misleading.
+
+    Only these two shapes are checked here; whether a remaining value is a *valid* config is
+    the feature's own `from_spec`.
+    """
+    label = _FEATURE_LABELS[feature]
+    if value is False:
+        raise CompilationError(
+            f"'{feature}=false' is not supported yet: dbt-confluent can currently only turn "
+            f"{label} on, not off, and `false` is reserved for turning it off in a future "
+            f"release. If you don't want {label} on this model, remove `{feature}` from its "
+            f"config."
+        )
+    if isinstance(value, dict) and not value:
+        raise CompilationError(
+            f"'{feature}' is an empty mapping, which configures nothing and is not a way to "
+            f"turn {label} off (dbt-confluent can currently only turn it on). Set its fields, "
+            f"or remove `{feature}` from the model's config."
+        )
 
 
 def fetchmany_with_retry(cursor, limit, attempts=4, interval=5):
