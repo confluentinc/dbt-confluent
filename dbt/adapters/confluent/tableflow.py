@@ -15,7 +15,6 @@ being dropped.
 
 import json
 import re
-import time
 from dataclasses import dataclass
 from typing import NoReturn
 
@@ -42,21 +41,19 @@ from confluent_sql.exceptions import (
     TableflowTopicAlreadyExistsError,
     TableflowTopicNotFoundError,
 )
-from confluent_sql.polling import sleep_with_backoff
 from confluent_sql.tableflow import Fields, normalize_table_formats
 from dbt_common.exceptions import CompilationError, DbtDatabaseError
 from dbt_common.ui import warning_tag
 
 from dbt.adapters.base import BaseRelation
+from dbt.adapters.confluent.control_plane import (
+    CREATE_ALREADY_EXISTS_TIMEOUT_SECS,
+    retry_enable_while_exists,
+)
+from dbt.adapters.confluent.utils import require_positive_feature_config
 from dbt.adapters.events.logging import AdapterLogger
 
 logger = AdapterLogger("Confluent")
-
-# How long `create_tableflow_topic` keeps retrying a create that the server rejects as "already
-# enabled". Every create follows a check (or a confirmed removal) that Tableflow is absent, so
-# that rejection means a stale record is still being torn down server-side (its removal can
-# lag the 404 `TableflowApi.disable` waits for) or something else is changing this topic.
-CREATE_ALREADY_EXISTS_TIMEOUT_SECS = 300
 
 # Each `tableflow.storage.kind`/`error_handling.mode` value, verbatim as the
 # API/driver name it (`ManagedStorage.kind`, `TableflowErrorHandlingSuspend.mode`,
@@ -123,6 +120,7 @@ class TableflowDesiredState:
         below): a format/storage-kind/error-handling-mode the driver adds tomorrow is
         accepted here with no adapter change.
         """
+        require_positive_feature_config("tableflow", tableflow_config)
         if not isinstance(tableflow_config, dict):
             raise CompilationError("'tableflow' config must be a mapping.")
         unknown = set(tableflow_config) - _TABLEFLOW_CONFIG_KEYS
@@ -230,7 +228,7 @@ def reconcile_tableflow_config(
     wrapping -- so any error other than the expected "already enabled"/
     "already exists" outcomes is wrapped here instead.
     """
-    if not tableflow_config:
+    if tableflow_config is None:
         return
 
     # Raises CompilationError on anything malformed -- this is the only validation
@@ -436,15 +434,9 @@ def _require_identifier(relation: BaseRelation) -> str:
 def _enable_retrying_while_exists(
     handle: Connection, relation: BaseRelation, desired: TableflowDesiredState
 ) -> TableflowTopic:
-    """`TableflowApi.enable`, retried for up to `CREATE_ALREADY_EXISTS_TIMEOUT_SECS` while the
-    server answers "already enabled"; raises that error if it never clears.
+    """`TableflowApi.enable`, retried (see `retry_enable_while_exists`) while the server answers
+    "already enabled"."""
 
-    Safe to retry: that answer means nothing was created. Deliberately not treated as success:
-    the record may be a stale one still being deleted, or a concurrent enable with a different
-    config.
-    """
-
-    started_at = time.monotonic()
     table_name = _require_identifier(relation)
 
     def enable() -> TableflowTopic:
@@ -455,36 +447,17 @@ def _enable_retrying_while_exists(
             config=desired.config,
         )
 
-    def log_conflict(attempt: int, error: TableflowTopicAlreadyExistsError) -> None:
-        # Diagnostic only: show what the server says exists, so a stale record can be told
-        # apart from a live one. Never lets a failing GET mask the conflict being handled.
+    def describe_current() -> str:
         try:
-            state = json.dumps(_describe_topic(handle.get_tableflow_api().get(table_name)))
+            return json.dumps(_describe_topic(handle.get_tableflow_api().get(table_name)))
         except TableflowTopicNotFoundError:
-            state = "GET found no Tableflow topic (404)"
+            return "GET found no Tableflow topic (404)"
         except ConfluentSqlError as e:
-            state = f"GET failed: {e}"
-        logger.info(
-            f"Tableflow create for {relation} hit 'already exists' (attempt {attempt}, "
-            f"{time.monotonic() - started_at:.1f}s in): {error}. Current state: {state}. "
-            f"Retrying for up to {CREATE_ALREADY_EXISTS_TIMEOUT_SECS}s; if this dbt build "
-            f"times out, retry it later."
-        )
+            return f"GET failed: {e}"
 
-    attempt = 1
-    try:
-        return enable()
-    except TableflowTopicAlreadyExistsError as e:
-        last_error = e
-    log_conflict(attempt, last_error)
-    for _ in sleep_with_backoff(CREATE_ALREADY_EXISTS_TIMEOUT_SECS, started_at=started_at):
-        attempt += 1
-        try:
-            return enable()
-        except TableflowTopicAlreadyExistsError as e:
-            last_error = e
-            log_conflict(attempt, e)
-    raise last_error
+    return retry_enable_while_exists(
+        enable, TableflowTopicAlreadyExistsError, describe_current, "Tableflow", relation
+    )
 
 
 def _describe_topic(topic: TableflowTopic) -> dict:
@@ -685,21 +658,24 @@ def reraise_tableflow_auth_error(e: ProgrammingError) -> NoReturn:
 
     `ProgrammingError` covers more than this one case, so only the
     known "no global key" messages are rewritten: the driver's Kafka cluster
-    lookup ("Kafka cluster lookups require a global API key ...", raised when
-    `database` can't be resolved to a Kafka cluster id) and its Tableflow
-    surface ("Tableflow requires a global API key or a ... pair ..."). Anything
-    else re-raises as-is rather than risk mislabeling an unrelated
-    `ProgrammingError`.
+    lookup ("Kafka cluster lookups require a global API key or a cloud_api_key/
+    cloud_api_secret pair ...", raised when `database` can't be resolved to a Kafka
+    cluster id) and its Tableflow surface ("Tableflow requires a global API key
+    or a ... pair ..."). Anything else re-raises as-is rather than risk
+    mislabeling an unrelated `ProgrammingError`.
 
-    The message offers the two ways the driver can satisfy Tableflow (#105).
+    The message offers the ways the driver can satisfy Tableflow (#105): a Global key, or a
+    Tableflow key plus a way to find the Kafka cluster id (`database_kafka_cluster_id`, or a
+    `cloud_*` key that can look it up).
     """
     if not re.search(r"\brequires? a global API key\b", str(e)):
         raise e
     raise DbtDatabaseError(
         "Tableflow needs a credential it can use and a Kafka cluster id. Add "
         "`global_api_key`/`global_api_secret` to your profile, or add "
-        "`tableflow_api_key`/`tableflow_api_secret` together with "
-        "`database_kafka_cluster_id` (the `lkc-...` id of the `schema` cluster) -- see "
+        "`tableflow_api_key`/`tableflow_api_secret` together with either "
+        "`database_kafka_cluster_id` (the `lkc-...` id of the `schema` cluster) or "
+        "`cloud_api_key`/`cloud_api_secret` (so the cluster id can be looked up) -- see "
         "README.md#fine-grained-credentials."
     ) from e
 

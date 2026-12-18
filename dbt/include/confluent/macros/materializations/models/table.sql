@@ -5,7 +5,9 @@
      mistake should fail before any warehouse I/O, not after. `tableflow` isn't
      validated here: unlike distributed_by, it's never baked into this DDL, so a
      bad value can't doom a --full-refresh recreate -- ensure_tableflow_config
-     validates it for real when it actually applies the config. #}
+     validates it for real when it actually applies the config. `lightning_table`, unlike `tableflow`, *is* validated in
+     validate_materialization_config before any DDL: a name the lightning-table API rejects
+     should fail before a table is created under that name. #}
   {% do validate_materialization_config() %}
   {%- do adapter.validate_distributed_by_config(config.get('distributed_by')) -%}
   {%- set existing_relation = load_cached_relation(this) -%}
@@ -33,6 +35,7 @@
   {% endif %}
 
   {{ ensure_tableflow_config(target_relation) }}
+  {{ ensure_lightning_table_config(target_relation) }}
 
   {% if action != 'skip' %}
     {% do persist_docs(target_relation, model) %}

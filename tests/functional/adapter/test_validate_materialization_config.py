@@ -40,6 +40,28 @@ OVERRIDDEN_CONFIG_VIEW = """
 select 1 as id
 """
 
+# A `lightning_table` value meant for the user's own macro, opted out on a view (which doesn't
+# consume it): dbt-confluent must not validate it as its own. Its unknown key would fail
+# `lightning_table` validation, as would a Flink-only profile's credentials check.
+IGNORED_FEATURE_CONFIG_VIEW = """
+{{ config(
+    materialized='view',
+    lightning_table={'my_own_key': 'x'},
+    ignore_unsupported_config=['lightning_table'],
+) }}
+select 1 as id
+"""
+
+# dbt can only turn Tableflow / lightning tables on, so the config is either absent or a positive
+# block. `false` is reserved for turning them off in a future release; `{}` means nothing. Both
+# are refused before any DDL, so no table is created and no feature-capable credentials needed.
+OFF_SOUNDING_FEATURE_CONFIGS = {
+    "lightning_false": "lightning_table=false",
+    "lightning_empty": "lightning_table={}",
+    "tableflow_false": "tableflow=false",
+    "tableflow_empty": "tableflow={}",
+}
+
 MODELS_YML = """
 models:
   - name: bad_config_table
@@ -61,6 +83,11 @@ class TestValidateMaterializationConfig(ConfluentFixtures):
         return {
             "bad_config_table.sql": BAD_CONFIG_TABLE,
             "overridden_config_view.sql": OVERRIDDEN_CONFIG_VIEW,
+            "ignored_feature_config_view.sql": IGNORED_FEATURE_CONFIG_VIEW,
+            **{
+                f"off_{name}.sql": f"{{{{ config(materialized='table', {config}) }}}}\nselect 1 as id\n"
+                for name, config in OFF_SOUNDING_FEATURE_CONFIGS.items()
+            },
             "models.yml": MODELS_YML,
         }
 
@@ -83,3 +110,23 @@ class TestValidateMaterializationConfig(ConfluentFixtures):
         assert result.status.name == "Success", (
             f"Expected a successful run but got status '{result.status.name}': {result.message}"
         )
+
+    def test_ignored_feature_config_is_not_validated(self, project, run_dbt_results):
+        result = get_result_by_name(run_dbt_results, "ignored_feature_config_view")
+        assert result is not None, "ignored_feature_config_view not found in results"
+        assert result.status.name == "Success", (
+            f"Expected a successful run but got status '{result.status.name}': {result.message}"
+        )
+
+    @pytest.mark.parametrize("name", sorted(OFF_SOUNDING_FEATURE_CONFIGS))
+    def test_off_sounding_feature_config_is_refused_before_any_ddl(
+        self, project, run_dbt_results, name
+    ):
+        result = get_result_by_name(run_dbt_results, f"off_{name}")
+        assert result is not None, f"off_{name} not found in results"
+        assert result.status.name == "Error", (
+            f"Expected status 'Error' but got '{result.status.name}'"
+        )
+        assert "not supported yet" in result.message or "empty mapping" in result.message
+        # The real reason, not a credentials error that a Flink-only profile would hit first.
+        assert "API key" not in result.message

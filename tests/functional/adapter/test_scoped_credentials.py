@@ -11,6 +11,10 @@ up front, per MATERIALIZATIONS.md#tableflow and #function-credentials:
 | Flink key + Cloud key                            | refused   | works    |
 | Flink key + Tableflow key + database_kafka_...id | works     | refused  |
 
+`TestCloudKeyReach` (end of file) covers what a Cloud key adds: it can infer the cloud settings
+(and the organization too, on an account that reaches only one, which these tests don't rely
+on), look up the Kafka cluster id for a Tableflow key, and reach lightning tables.
+
 The unit tests cover every combination; these show the driver accepts the scoped keys and that
 a refusal happens before any DDL. (A Global key and `auth: oauth` also work for both; neither
 is a case here. The existing test suites for those features exercise global API keys extensively,
@@ -39,6 +43,10 @@ from tests.functional.adapter.test_function import (
     function_sql,
     write_package,
 )
+from tests.functional.adapter.test_lightning_table import (
+    disable_lightning_table_best_effort,
+    get_lightning_table,
+)
 from tests.functional.adapter.test_tableflow import (
     _disable_tableflow_best_effort as disable_tableflow_best_effort,
 )
@@ -55,9 +63,14 @@ REQUIRED_ENV = (
     "CONFLUENT_TABLEFLOW_API_SECRET",
     "CONFLUENT_KAFKA_CLUSTER_ID",
 )
-_missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
 
-pytestmark = pytest.mark.skipif(bool(_missing), reason=f"Needs {', '.join(_missing)}")
+
+def requires_env(*names: str):
+    """Skip a class unless every environment variable in `names` is set. Gated per class (not
+    module-wide) so a class that needs fewer variables isn't skipped for lack of others."""
+    missing = [name for name in names if not os.getenv(name)]
+    return pytest.mark.skipif(bool(missing), reason=f"Needs {', '.join(missing)}")
+
 
 TABLE = "tf_creds_table"
 FUNCTION = "tf_creds_function"
@@ -106,6 +119,7 @@ def key_fields(prefix: str) -> dict[str, str]:
     }
 
 
+@requires_env(*REQUIRED_ENV)
 class TestScopedCredentials(FunctionFixtures):
     """Each credential set against the same Tableflow model and function."""
 
@@ -198,3 +212,103 @@ def error_message(results, name: str) -> str:
     result = get_result_by_name(results, name)
     assert result is not None and result.status.name == "Error", f"{name} did not fail: {result}"
     return result.message
+
+
+# -- What a Cloud key adds: inference, Tableflow's cluster lookup, lightning tables --
+
+PLAIN_MODEL = """
+{{ config(materialized='table') }}
+select 1 as id
+"""
+
+LIGHTNING_TABLE_MODEL = """
+{{ config(materialized='table', lightning_table={'description': 'scoped credentials test'}) }}
+select 1 as id
+"""
+
+PLAIN, TABLEFLOW_NO_CLUSTER_ID, LIGHTNING = "lt_plain", "lt_tableflow", "lt_lightning"
+
+# Profile fields the Cloud key must infer (or look up) here. `organization_id` is deliberately
+# kept: an account reaching several organizations can't infer one (see
+# test_connection_inference.py), and these tests must run for either kind of account.
+INFERRED_FIELDS = ("cloud_provider", "cloud_region", "host", "endpoint")
+
+
+@requires_env(
+    "CONFLUENT_FLINK_API_KEY",
+    "CONFLUENT_FLINK_API_SECRET",
+    "CONFLUENT_GLOBAL_API_KEY",  # the `default` target, used for cleanup
+    "CONFLUENT_GLOBAL_API_SECRET",
+    "CONFLUENT_CLOUD_API_KEY",
+    "CONFLUENT_CLOUD_API_SECRET",
+)
+class TestCloudKeyReach(FunctionFixtures):
+    """Each target is a Flink key plus a Cloud key, with no cloud settings, `endpoint` or
+    `database_kafka_cluster_id`: the driver has to infer or look up all of them."""
+
+    NAME = "cloudkeyreach"
+
+    @pytest.fixture(scope="class")
+    def profiles_config_update(self, dbt_profile_target, statement_name_prefix):
+        base = {k: v for k, v in dbt_profile_target.items() if "_api_" not in k}
+        base |= {
+            "statement_name_prefix": statement_name_prefix,
+            "statement_label": f"dbt-test-{uuid4()}",
+        }
+        flink_key, cloud_key = key_fields("flink"), key_fields("cloud")
+        sparse = {k: v for k, v in base.items() if k not in INFERRED_FIELDS}
+        outputs = {
+            "default": {**base, **key_fields("global")},
+            "cloud_key": {**sparse, **flink_key, **cloud_key},
+        }
+        # Only the Tableflow test needs a Tableflow key (and skips itself without one), so the
+        # other tests here still run when it isn't configured.
+        if all(os.getenv(f"CONFLUENT_TABLEFLOW_API_{part}") for part in ("KEY", "SECRET")):
+            outputs["tableflow_and_cloud_key"] = {
+                **sparse,
+                **flink_key,
+                **cloud_key,
+                **key_fields("tableflow"),
+            }
+        return {"test": {"outputs": outputs, "target": "default"}}
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {
+            f"{PLAIN}.sql": PLAIN_MODEL,
+            f"{TABLEFLOW_NO_CLUSTER_ID}.sql": TABLEFLOW_MODEL,
+            f"{LIGHTNING}.sql": LIGHTNING_TABLE_MODEL,
+        }
+
+    @pytest.fixture(scope="class", autouse=True)
+    def disable_enablements(self, project, class_clean_up):
+        # Tears down before `class_clean_up` drops the relations; needs the Global key (see
+        # `TestScopedCredentials.disable_tableflow`).
+        yield
+        run_dbt(["parse", "--target", "default"])
+        existing = {row[0] for row in project.run_sql("show tables", fetch="all")}
+        if physical_name(TABLEFLOW_NO_CLUSTER_ID) in existing:
+            disable_tableflow_best_effort(project, TABLEFLOW_NO_CLUSTER_ID)
+        if physical_name(LIGHTNING) in existing:
+            disable_lightning_table_best_effort(project, LIGHTNING)
+
+    def test_cloud_key_infers_cloud_settings(self, project):
+        run_dbt(["build", "--select", PLAIN, "--target", "cloud_key"])
+
+    @requires_env("CONFLUENT_TABLEFLOW_API_KEY", "CONFLUENT_TABLEFLOW_API_SECRET")
+    def test_tableflow_key_with_cloud_key_looks_up_the_cluster_id(self, project):
+        run_dbt(
+            ["build", "--select", TABLEFLOW_NO_CLUSTER_ID, "--target", "tableflow_and_cloud_key"]
+        )
+
+        topic = get_tableflow(project, TABLEFLOW_NO_CLUSTER_ID)
+        assert topic is not None, "Tableflow was not enabled"
+        assert topic.phase.name == "RUNNING"
+
+    def test_cloud_key_enables_a_lightning_table(self, project):
+        run_dbt(["build", "--select", LIGHTNING, "--target", "cloud_key"])
+
+        lt = get_lightning_table(project, LIGHTNING)
+        assert lt is not None, "lightning table was not enabled"
+        assert lt.phase.name in ("ACTIVE", "DEGRADED")
+        assert lt.spec.description == "scoped credentials test"
