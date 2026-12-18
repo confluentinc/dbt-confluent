@@ -75,7 +75,6 @@ class TestFromSpec:
         ("config", "model_description", "expected"),
         [
             (True, "model desc", "model desc"),
-            ({}, "model desc", "model desc"),
             ({"description": "explicit"}, "model desc", "explicit"),
             ({"description": "explicit"}, None, "explicit"),
             ({"description": None}, "model desc", "model desc"),
@@ -92,6 +91,8 @@ class TestFromSpec:
             ("yes", "d", "true or a mapping"),
             (["description"], "d", "true or a mapping"),
             (1, "d", "true or a mapping"),
+            ({}, "model desc", "empty mapping"),
+            (False, "model desc", "not supported yet.*reserved for turning"),
             ({"descripton": "typo"}, "d", "unknown key.*descripton.*Allowed keys: description"),
             (True, None, "non-blank description"),
             (True, "", "non-blank description"),
@@ -122,9 +123,25 @@ class TestValidateName:
 
 
 class TestReconcile:
-    @pytest.mark.parametrize("config", [None, False, {}])
-    def test_falsy_config_makes_no_api_calls(self, handle, rel, config):
-        lightning_table.reconcile_lightning_table_config(handle, rel, config, "d")
+    def test_absent_config_makes_no_api_calls(self, handle, rel):
+        lightning_table.reconcile_lightning_table_config(handle, rel, None, "d")
+        handle.get_rtce_api.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("config", "match"),
+        [
+            (False, "not supported yet.*reserved for turning"),
+            ({}, "empty mapping"),
+            (0, "true or a mapping"),
+            ("", "true or a mapping"),
+            ([], "true or a mapping"),
+        ],
+    )
+    def test_anything_but_a_positive_config_is_an_error_before_any_api_call(
+        self, handle, rel, config, match
+    ):
+        with pytest.raises(CompilationError, match=match):
+            lightning_table.reconcile_lightning_table_config(handle, rel, config, "d")
         handle.get_rtce_api.assert_not_called()
 
     def test_absent_enables_with_description(self, handle, api, rel, logger):
@@ -368,9 +385,13 @@ class TestAdapterValidate:
     def adapter(self):
         return ConfluentAdapter.__new__(ConfluentAdapter)
 
-    def test_falsy_config_skips_all_checks(self, adapter):
+    def test_absent_config_skips_all_checks(self, adapter):
         adapter.validate_lightning_table_config("1-bad name", None, None)
-        adapter.validate_lightning_table_config("1-bad name", False, None)
+
+    @pytest.mark.parametrize("config", [False, {}, 0, "", []])
+    def test_non_positive_config_is_rejected_not_skipped(self, adapter, config):
+        with pytest.raises(CompilationError):
+            adapter.validate_lightning_table_config("my_table", config, "d")
 
     def test_checks_name_then_description(self, adapter):
         with pytest.raises(CompilationError, match="alias"):

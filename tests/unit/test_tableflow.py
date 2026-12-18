@@ -58,8 +58,21 @@ class TestEnsureTableflowConfig:
         handle.get_tableflow_api().get.assert_not_called()
         handle.get_tableflow_api().enable.assert_not_called()
 
-    def test_empty_config_is_a_no_op(self, handle):
-        tableflow.reconcile_tableflow_config(handle, make_relation("t"), {})
+    @pytest.mark.parametrize(
+        ("config", "match"),
+        [
+            (False, "not supported yet.*reserved for turning"),
+            ({}, "empty mapping"),
+            (0, "must be a mapping"),
+            ("", "must be a mapping"),
+            ([], "must be a mapping"),
+        ],
+    )
+    def test_anything_but_a_positive_config_is_an_error_before_any_api_call(
+        self, handle, config, match
+    ):
+        with pytest.raises(CompilationError, match=match):
+            tableflow.reconcile_tableflow_config(handle, make_relation("t"), config)
         handle.get_tableflow_api().get.assert_not_called()
         handle.get_tableflow_api().enable.assert_not_called()
 

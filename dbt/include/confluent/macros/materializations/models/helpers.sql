@@ -22,11 +22,13 @@
       since a name the API rejects shouldn't fail only after the table was created.
       Each is checked only on a materialization that consumes it: on any other, the key got
       past the check above only via ignore_unsupported_config, so it is the user's own. -#}
-  {% if execute and config.get('tableflow') and adapter.materialization_consumes(materialized, 'tableflow') %}
+  {% if execute and config.get('tableflow') is not none and adapter.materialization_consumes(materialized, 'tableflow') %}
+    {% do adapter.require_positive_feature_config('tableflow', config.get('tableflow')) %}
     {% do adapter.require_tableflow_credentials() %}
     {% do adapter.require_profile_relation('tableflow', this.database, this.schema) %}
   {% endif %}
-  {% if execute and config.get('lightning_table') and adapter.materialization_consumes(materialized, 'lightning_table') %}
+  {% if execute and config.get('lightning_table') is not none and adapter.materialization_consumes(materialized, 'lightning_table') %}
+    {% do adapter.require_positive_feature_config('lightning_table', config.get('lightning_table')) %}
     {% do adapter.require_lightning_table_credentials() %}
     {% do adapter.require_lightning_table_scope() %}
     {% do adapter.require_profile_relation('lightning_table', this.database, this.schema) %}
@@ -149,12 +151,12 @@ WITH (
      no-longer-configured Tableflow topic or lightning table on the relation
      being dropped is left as-is (same "we only ever touch what's configured"
      rule `ensure_tableflow_config` and `ensure_lightning_table_config`
-     follow) and may end up racing the drop; see MATERIALIZATIONS.md's
-     Tableflow section for the accepted trade-off. #}
-  {% if execute and config.get('tableflow') %}
+     follow) and may end up racing the drop; see "Turning Tableflow off" and
+     "Turning a lightning table off" in MATERIALIZATIONS.md. #}
+  {% if execute and config.get('tableflow') is not none %}
     {% do adapter.disable_tableflow_if_enabled(relation) %}
   {% endif %}
-  {% if execute and config.get('lightning_table') %}
+  {% if execute and config.get('lightning_table') is not none %}
     {% do adapter.disable_lightning_table_if_enabled(relation) %}
   {% endif %}
 {% endmacro %}

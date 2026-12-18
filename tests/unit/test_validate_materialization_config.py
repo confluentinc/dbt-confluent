@@ -249,3 +249,29 @@ class TestMaterializationConsumes:
     def test_unknown_materialization_is_assumed_to_consume(self, adapter):
         # validate_materialization_config doesn't police these either; keep the checks on.
         assert adapter.materialization_consumes("my_custom_materialization", "lightning_table")
+
+
+class TestRequirePositiveFeatureConfig:
+    """The pre-DDL check in helpers.sql's `validate_materialization_config()`. dbt can only turn
+    `tableflow` / `lightning_table` on (turning them off is not supported yet, and `false` is
+    reserved for that), so a config is either absent or a positive block. Anything that reads as
+    "off" is rejected here, before any credential check or DDL."""
+
+    @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
+    def test_false_is_reserved(self, adapter, feature):
+        with pytest.raises(
+            CompilationError, match=rf"'{feature}=false' is not supported yet"
+        ) as e:
+            adapter.require_positive_feature_config(feature, False)
+        assert "reserved for turning" in str(e.value)
+        assert f"remove `{feature}`" in str(e.value)
+
+    @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
+    def test_empty_mapping_is_rejected(self, adapter, feature):
+        with pytest.raises(CompilationError, match=rf"'{feature}' is an empty mapping"):
+            adapter.require_positive_feature_config(feature, {})
+
+    @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
+    @pytest.mark.parametrize("value", [True, {"description": "d"}, {"table_formats": "ICEBERG"}])
+    def test_positive_values_pass_through_to_full_validation(self, adapter, feature, value):
+        adapter.require_positive_feature_config(feature, value)

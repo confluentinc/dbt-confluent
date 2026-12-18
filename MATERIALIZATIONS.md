@@ -837,11 +837,12 @@ That table can be [queried by external engines](https://docs.confluent.io/cloud/
 
 A Tableflow configuration can be added to any materialization that owns a real Kafka-backed table ([`table`](#table), [`streaming_table`](#streaming-table), [`streaming_source`](#streaming-source), [`materialized_table`](#materialized-table)) and supports the following fields:
 
+> **dbt can only turn Tableflow on.** There is no config to turn it off in place yet. If you don't want Tableflow on a model, don't mention `tableflow` in its config at all: `tableflow=false` and `tableflow={}` are both compile errors. (`false` is reserved: a future release will use it to turn Tableflow off.) To end Tableflow on a model that has it, remove the config and `--full-refresh` the model (destructive: it drops the table and its data); see [Turning Tableflow off](#turning-tableflow-off).
+
 Tableflow is reconciled on every run. The adapter creates it when it is absent, patches changes in
 place when possible, and disables and re-enables it when a storage change requires recreation.
-Removing the `tableflow` config does not disable existing Tableflow; use `--full-refresh` or the
-adapter's lifecycle operation to disable it. If Tableflow is in `FAILED`, the run warns about that
-state even when there is no configuration patch to send.
+If Tableflow is in `FAILED`, the run warns about that state even when there is no configuration
+patch to send.
 
 <table>
 <tr><th>Field</th><th>Description</th></tr>
@@ -914,6 +915,20 @@ A mapping with various tableflow topic-level configuration settings:
   - If you previously ran your models with only the flink API key configured, you may need to generate a new key for Tableflow.
   - Note that a global API works for the Flink APIs as well, so you do not need to provide both.
 
+#### Turning Tableflow off
+
+dbt can't yet turn Tableflow off in place. dbt can only turn it on, and no value of the config turns it off:
+
+- To not use Tableflow on a model, leave `tableflow` out of its config entirely.
+- `tableflow=false` is a compile error. `false` is reserved for turning Tableflow off in a future release, so it is refused now rather than accepted and silently ignored.
+- `tableflow={}` is a compile error, since it configures nothing.
+- The same goes for a project-level default (`+tableflow` in `dbt_project.yml`): it reaches every model it covers, and `false` can't carve one out, so scope it to just the models that want Tableflow.
+
+Removing `tableflow` from a model that had it only stops dbt managing Tableflow: if it is already enabled on the topic, it keeps running. There are two ways to actually turn it off:
+
+1. **Remove the config, then run the model with `--full-refresh`.** This is the way to do it from dbt, and it is destructive: the table and its Kafka topic are dropped, with all their data, and the table is recreated without Tableflow. Deleting the topic is what removes the enablement. (If `tableflow` is still in the config, the same `--full-refresh` recreates the table and enables Tableflow again.)
+2. **To keep the table and its data, disable Tableflow outside dbt** (the Confluent Cloud console, CLI or API), and remove the `tableflow` config from the model before the next run. Otherwise that run enables it again.
+
 ### Lightning tables
 
 ```sql
@@ -923,11 +938,12 @@ A mapping with various tableflow topic-level configuration settings:
 
 A lightning table (RTCE) is enabled on the Kafka topic behind a model. It can be added to any materialization that owns a real Kafka-backed table ([`table`](#table), [`streaming_table`](#streaming-table), [`streaming_source`](#streaming-source), [`materialized_table`](#materialized-table)). Its only setting is a description.
 
-- `true`, or a mapping without `description`, uses the model's dbt `description`. An explicit `description` in the mapping wins. The only key a mapping accepts is `description`; anything else is a compile error.
-- The description must be 1 to 2048 characters and not blank. It is never truncated: too long, or missing, is a compile error saying how to fix it.
-- Unset, `false` or `{}` does nothing, with no API calls.
+> **dbt can only turn a lightning table on.** There is no config to turn it off in place yet. If you don't want a lightning table on a model, don't mention `lightning_table` in its config at all: `lightning_table=false` and `lightning_table={}` are both compile errors. (`false` is reserved: a future release will use it to turn the lightning table off.) To end a lightning table on a model that has one, remove the config and `--full-refresh` the model (destructive: it drops the table and its data); see [Turning a lightning table off](#turning-a-lightning-table-off).
 
-It is reconciled on every run: enabled when absent (this can take a few minutes), updated when the description differs from the live one, and otherwise left alone. A lightning table that already matches its config but is `FAILED` or `DEGRADED` (still queryable, but updates may be delayed) only makes the run warn. So does an enable or update that leaves it `DEGRADED`, since the table exists and can be queried. The run fails when enabling or updating doesn't succeed: an enable that ends `FAILED` or isn't queryable within a few minutes, or an update to a `FAILED` lightning table. Removing the `lightning_table` config does not disable an existing lightning table. On `--full-refresh` of a model that sets `lightning_table`, it is disabled before the table is dropped and re-enabled after the recreate.
+- `true` uses the model's dbt `description`. A mapping with an explicit `description` uses that instead. `description` is the only key a mapping may contain; any other key is a compile error.
+- The description must be 1 to 2048 characters and not blank. It is never truncated: too long, or missing, is a compile error saying how to fix it.
+
+It is reconciled on every run: enabled when absent (this can take a few minutes), updated when the description differs from the live one, and otherwise left alone. A lightning table that already matches its config but is `FAILED` or `DEGRADED` (still queryable, but updates may be delayed) only makes the run warn. So does an enable or update that leaves it `DEGRADED`, since the table exists and can be queried. The run fails when enabling or updating doesn't succeed: an enable that ends `FAILED` or isn't queryable within a few minutes, or an update to a `FAILED` lightning table. On `--full-refresh` of a model that sets `lightning_table`, it is disabled before the table is dropped and re-enabled after the recreate.
 
 The config is validated before any DDL runs, so a name or description the API rejects fails before a table is created. A lightning table's name must start with a letter and contain only letters, digits and underscores; set the model's `alias` if yours doesn't. (A `name_prefix`'s hyphens are already turned into underscores.)
 
@@ -936,6 +952,20 @@ The config is validated before any DDL runs, so a name or description the API re
 - Requires `auth: oauth`, a Global API key, or a Cloud API key (`cloud_api_key` / `cloud_api_secret`). A Flink-region or Tableflow key is not enough. See [Fine-grained credentials](README.md#fine-grained-credentials).
 - The cloud and region must be known: set `cloud_provider` and `cloud_region` if you use a private-networking `endpoint` that isn't a standard `flink.<region>.<cloud>[.private].confluent.cloud` host. This is checked before any DDL, so a `--full-refresh` never disables and drops a lightning table it then can't re-enable.
 - The model must be in the profile's `database` and `schema`, since calls always target that environment and the Kafka cluster behind the `schema`.
+
+#### Turning a lightning table off
+
+dbt can't yet turn a lightning table off in place. dbt can only turn it on, and no value of the config turns it off:
+
+- To not use a lightning table on a model, leave `lightning_table` out of its config entirely.
+- `lightning_table=false` is a compile error. `false` is reserved for turning the lightning table off in a future release, so it is refused now rather than accepted and silently ignored.
+- `lightning_table={}` is a compile error, since it configures nothing.
+- The same goes for a project-level default (`+lightning_table` in `dbt_project.yml`): it reaches every model it covers, and `false` can't carve one out, so scope it to just the models that want one.
+
+Removing `lightning_table` from a model that had it only stops dbt managing the lightning table: if it is already enabled on the topic, it keeps running. There are two ways to actually turn it off:
+
+1. **Remove the config, then run the model with `--full-refresh`.** This is the way to do it from dbt, and it is destructive: the table and its Kafka topic are dropped, with all their data, and the table is recreated without the lightning table. Deleting the topic is what removes the enablement. (If `lightning_table` is still in the config, the same `--full-refresh` recreates the table and enables the lightning table again.)
+2. **To keep the table and its data, disable the lightning table outside dbt** (the Confluent Cloud console, CLI or API), and remove the `lightning_table` config from the model before the next run. Otherwise that run enables it again.
 
 ### Distributed By
 

@@ -43,7 +43,7 @@ from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
 from .option_values import option_values_match
 from .statement_sql import same_sql
-from .utils import fetch_from_cursor
+from .utils import fetch_from_cursor, require_positive_feature_config
 
 logger = AdapterLogger("Confluent")
 
@@ -276,6 +276,13 @@ class ConfluentAdapter(SQLAdapter):
                 f"always target the environment and Kafka cluster the profile names -- see "
                 f"README.md#fine-grained-credentials."
             )
+
+    @available
+    def require_positive_feature_config(self, feature: str, value: object) -> None:
+        """Jinja-facing `utils.require_positive_feature_config`: called first, before any
+        credential check or DDL, for a `tableflow` / `lightning_table` that is set. dbt can only
+        turn these on, so `false` (reserved for turning them off later) and `{}` are errors."""
+        require_positive_feature_config(feature, value)
 
     @available
     def materialization_consumes(self, materialization: str, key: str) -> bool:
@@ -685,10 +692,10 @@ class ConfluentAdapter(SQLAdapter):
         lightning_table_config: object,
         model_description: str | None,
     ) -> None:
-        """Raise `CompilationError` if a truthy `lightning_table` config, or the model's name,
-        would be rejected by the lightning table API. Validation only, with no driver calls;
-        it runs before any DDL so a bad name or description can't leave a table behind."""
-        if not lightning_table_config:
+        """Raise `CompilationError` if a set `lightning_table` config, or the model's name,
+        would be rejected by the lightning table API. Validation only, with no driver calls; it
+        runs before any DDL so a bad name or description can't leave a table behind."""
+        if lightning_table_config is None:
             return
         lightning_table.validate_lightning_table_name(identifier)
         lightning_table.LightningTableDesiredState.from_spec(

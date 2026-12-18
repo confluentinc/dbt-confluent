@@ -32,6 +32,7 @@ from dbt.adapters.confluent.control_plane import (
     CREATE_ALREADY_EXISTS_TIMEOUT_SECS,
     retry_enable_while_exists,
 )
+from dbt.adapters.confluent.utils import require_positive_feature_config
 from dbt.adapters.events.logging import AdapterLogger
 
 logger = AdapterLogger("Confluent")
@@ -59,6 +60,7 @@ class LightningTableDesiredState:
         stripped (what the user wrote is what's sent); but a missing or whitespace-only one is
         rejected here, which the driver's own length check doesn't do.
         """
+        require_positive_feature_config("lightning_table", config)
         if config is True:
             description = None
         elif isinstance(config, dict):
@@ -124,8 +126,9 @@ def reconcile_lightning_table_config(
         lightning_table=true                                  # description := model description
         lightning_table={'description': 'Orders, lookups'}    # explicit override
 
-    No-op (no API calls at all) if `config` is falsy; removing the config never disables an
-    existing lightning table, same rule as `tableflow`. Otherwise, on every run:
+    No-op (no API calls at all) if `config` is unset. dbt can only turn a lightning table on, so
+    `false` (reserved for turning it off later) and `{}` are errors. Removing the config never
+    disables an existing lightning table, same rule as `tableflow`. Otherwise, on every run:
 
     - Not enabled -> enable it, warning if it is DEGRADED once the enable settles (it exists
       and is queryable). Fails the run if it ends FAILED, or isn't queryable within the
@@ -140,7 +143,7 @@ def reconcile_lightning_table_config(
     Calls the driver's `Connection` directly (no SQL statement, no cursor), bypassing
     `exception_handler`'s usual wrapping, so errors are wrapped here instead.
     """
-    if not config:
+    if config is None:
         return
     desired = LightningTableDesiredState.from_spec(config, model_description)
     existing = probe_lightning_table_state(handle, relation)

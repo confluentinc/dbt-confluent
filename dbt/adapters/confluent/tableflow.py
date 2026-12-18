@@ -50,6 +50,7 @@ from dbt.adapters.confluent.control_plane import (
     CREATE_ALREADY_EXISTS_TIMEOUT_SECS,
     retry_enable_while_exists,
 )
+from dbt.adapters.confluent.utils import require_positive_feature_config
 from dbt.adapters.events.logging import AdapterLogger
 
 logger = AdapterLogger("Confluent")
@@ -119,6 +120,7 @@ class TableflowDesiredState:
         below): a format/storage-kind/error-handling-mode the driver adds tomorrow is
         accepted here with no adapter change.
         """
+        require_positive_feature_config("tableflow", tableflow_config)
         if not isinstance(tableflow_config, dict):
             raise CompilationError("'tableflow' config must be a mapping.")
         unknown = set(tableflow_config) - _TABLEFLOW_CONFIG_KEYS
@@ -226,7 +228,7 @@ def reconcile_tableflow_config(
     wrapping -- so any error other than the expected "already enabled"/
     "already exists" outcomes is wrapped here instead.
     """
-    if not tableflow_config:
+    if tableflow_config is None:
         return
 
     # Raises CompilationError on anything malformed -- this is the only validation
