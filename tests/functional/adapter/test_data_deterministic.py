@@ -126,12 +126,14 @@ class TestDataTestsAreDeterministic(ConfluentFixtures):
         assert f"time limit of {TEST_TIME_LIMIT_SECS} s" in message
         assert f"{PROFILE_TIME_LIMIT_SECS} s" not in message
 
-    def test_store_failures_stores_every_failing_row(self, project: TestProjInfo) -> None:
+    def test_store_failures_stores_every_failing_row(
+        self, project: TestProjInfo, relation_namespace: str
+    ) -> None:
         result = run_test("stores_every_failure", expect_pass=False)
 
         assert result.status == "fail"
         assert result.failures == NULL_ID_ROWS
-        stored = snapshot_query(
-            project, f"select * from {relation(project, 'stores_every_failure')}", fetch="all"
-        )
+        # The failures table is named after the test, under this class's relation prefix.
+        failures_table = relation(project, f"{relation_namespace}stores_every_failure")
+        stored = snapshot_query(project, f"select * from {failures_table}", fetch="all")
         assert len(stored) == NULL_ID_ROWS
