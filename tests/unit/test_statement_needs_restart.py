@@ -1,7 +1,7 @@
 """Unit tests for ConfluentAdapter.statement_needs_restart and inspect_statement.
 
 This is the decision input for the streaming-statement recovery path in
-`decide_action` (Jinja): True means re-submit the long-running INSERT.
+`plan_action` (Jinja): True means re-submit the long-running INSERT.
 Terminal phases and a missing statement (404, or 403 under pool-scoped
 roles, which return 403 instead of 404 for a missing / cross-pool
 statement) return True; healthy phases — including in-flight transitions —

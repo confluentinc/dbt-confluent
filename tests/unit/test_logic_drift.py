@@ -1,9 +1,9 @@
-"""Unit tests for the SQL logic check: `check_logic_drift`'s error, and its `decide_action` wiring.
+"""Unit tests for the SQL logic check, and for which checks a materialization runs.
 
-The wiring tests render the real helpers.sql with plain jinja2 and stand-ins for the dbt context
-the macros touch (as test_schema_drift_macros.py does), then check which adapter methods
-`decide_action` calls. Driven through the public `decide_action`, since `make_module` doesn't
-export the underscore macros.
+`check_logic_drift`'s error is tested directly. The rest render the real helpers.sql with plain
+jinja2 and stand-ins for the dbt context the macros touch (as test_schema_drift_macros.py does),
+and run `plan_action`, `enforce_checks` and `prepare_action` in the order a materialization does.
+Driven through those public macros, since `make_module` doesn't export the underscore macros.
 """
 
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ MACRO_FILE = (
     / "dbt/include/confluent/macros/materializations/models/helpers.sql"
 )
 MODEL_SQL = "select id, price from orders where region = 'US'"
-# The INSERT the streaming_table materialization renders on this run (decide_action's current_sql).
+# The INSERT the streaming_table materialization renders on this run (enforce_checks' current_sql).
 CURRENT_SQL = (
     "INSERT INTO `env-1`.`cluster-a`.`my_model` (id, price)\n    select id, price\n    from (\n"
     f"        {MODEL_SQL}\n    ) as model_subq"
@@ -105,6 +105,10 @@ def dbt_return(monkeypatch):
     monkeypatch.setattr(jinja2.runtime.Macro, "_invoke", _invoke)
 
 
+def _raise_compiler_error(message):
+    raise CompilationError(message)
+
+
 class _Config:
     """Stand-in for dbt's `config`, backed by a dict of model config."""
 
@@ -115,19 +119,21 @@ class _Config:
         return self._values.get(key, default)
 
 
-def _render_decide_action(
+def _run_checks(
     *,
     config,
     existing,
     inspected,
     current_sql=CURRENT_SQL,
     recoverable=True,
+    has_select_query=True,
     full_refresh=False,
     empty=False,
     invocation_args=None,
     contract_checks=None,
 ):
-    """Render helpers.sql and run decide_action. Returns (action, adapter mock).
+    """Render helpers.sql and run plan_action, enforce_checks and prepare_action, as a
+    materialization does. Returns (action, adapter mock).
 
     contract_checks, if given, collects a call per run of dbt's contract check.
     """
@@ -148,7 +154,7 @@ def _render_decide_action(
         log=lambda message, info=False: "",
         statement=lambda name, fetch_result=False, hidden=False, caller=None: "",
         load_result=lambda name: SimpleNamespace(table=object()),
-        exceptions=SimpleNamespace(raise_compiler_error=CompilationError),
+        exceptions=SimpleNamespace(raise_compiler_error=_raise_compiler_error),
         flags=SimpleNamespace(EMPTY=empty),
         invocation_args_dict=invocation_args or {},
         execute=True,
@@ -160,16 +166,18 @@ def _render_decide_action(
         ),
     )
     env.globals["return"] = _raise_return
-    # Macros from other files that the _prepare_create path calls.
+    # Macros from other files that the 'create' action calls.
     stubs = (
         "{% macro disable_old_tableflow_before_drop(relation) %}{% endmacro %}\n"
         "{% macro drop_relation_if_exists(relation) %}{% endmacro %}\n"
     )
     module = env.from_string(stubs + MACRO_FILE.read_text()).make_module(vars=env.globals)
-    action = module.decide_action(
-        existing, has_select_query=True, recoverable=recoverable, current_sql=current_sql
+    plan = module.plan_action(existing, recoverable=recoverable)
+    module.enforce_checks(
+        plan, existing, has_select_query=has_select_query, current_sql=current_sql
     )
-    return action, adapter
+    module.prepare_action(plan["action"], existing)
+    return plan["action"], adapter
 
 
 HEALTHY = StatementInspection(needs_restart=False, sql=STORED_SQL)
@@ -196,7 +204,7 @@ MISSING = StatementInspection(needs_restart=True, sql=None)
         pytest.param({"current_sql": None}, "skip", True, False, id="no-current-sql"),
     ],
 )
-def test_decide_action_wiring(kwargs, expected_action, looked_up, logic_checked):
+def test_plan_and_logic_check_wiring(kwargs, expected_action, looked_up, logic_checked):
     arguments = {
         "config": {"on_schema_drift": "fail"},
         "existing": relation("my_model"),
@@ -204,7 +212,7 @@ def test_decide_action_wiring(kwargs, expected_action, looked_up, logic_checked)
         **kwargs,
     }
 
-    action, adapter = _render_decide_action(**arguments)
+    action, adapter = _run_checks(**arguments)
 
     assert action == expected_action
     calls = [name for name, _, _ in adapter.method_calls]
@@ -225,106 +233,156 @@ def test_decide_action_wiring(kwargs, expected_action, looked_up, logic_checked)
 
 FAIL = "fail"
 IGNORE = "ignore"
+ALL = "all"
+COLUMNS = "columns"
+
+# The three situations an existing-relation model can be in, as the arguments that produce them.
+CREATE = {"existing": None, "inspected": None}
+SKIP = {"inspected": HEALTHY}
+RESTART = {"inspected": TERMINAL}
 
 
 @dataclass(frozen=True)
 class CheckCase:
-    """A model's setup, and which checks `decide_action` should run for it."""
+    """A model's setup, and which checks enforce_checks should run for it."""
 
-    materialized: str
-    on_schema_drift: str
-    contract_enforced: bool
-    # What inspect_statement finds; None for a materialization with no statement to inspect.
-    inspected: StatementInspection | None
-    expect_drift_check: bool
-    expect_contract_check: bool
+    config: dict
+    situation: dict
+    has_select_query: bool
+    recoverable: bool
+    # The `enforce` of the schema drift check, or None for no check.
+    expect_drift: str | None
+    expect_contract: bool
+    expect_logic: bool
 
 
+def _streaming_table(situation, on_schema_drift, **expected):
+    # A streaming_table is built from its yml columns whether or not a contract is enforced.
+    return CheckCase(
+        config={
+            "materialized": "streaming_table",
+            "on_schema_drift": on_schema_drift,
+            "contract": SimpleNamespace(enforced=False),
+        },
+        situation=situation,
+        has_select_query=True,
+        recoverable=True,
+        **expected,
+    )
+
+
+def _table(situation, on_schema_drift, contract_enforced, **expected):
+    return CheckCase(
+        config={
+            "materialized": "table",
+            "on_schema_drift": on_schema_drift,
+            "contract": SimpleNamespace(enforced=contract_enforced),
+        },
+        situation=situation,
+        has_select_query=True,
+        recoverable=False,
+        **expected,
+    )
+
+
+def _streaming_source(situation, on_schema_drift, **expected):
+    # Column definitions, not a SELECT, so there is nothing for a contract to check, even if one
+    # is enforced.
+    return CheckCase(
+        config={
+            "materialized": "streaming_source",
+            "on_schema_drift": on_schema_drift,
+            "contract": SimpleNamespace(enforced=True),
+        },
+        situation=situation,
+        has_select_query=False,
+        recoverable=False,
+        **expected,
+    )
+
+
+# Every row of enforce_checks' table, for each materialization that uses it.
 CHECK_CASES = {
-    # Skip under 'fail': both checks run, for a model built from yml columns.
-    "st-skip-fail": CheckCase(
-        materialized="streaming_table",
-        on_schema_drift=FAIL,
-        contract_enforced=False,
-        inspected=HEALTHY,
-        expect_drift_check=True,
-        expect_contract_check=True,
+    # A streaming_table: every check, and the contract check on every action but a skip under
+    # 'ignore'. A restart is checked under both settings.
+    "st-create-fail": _streaming_table(
+        CREATE, FAIL, expect_drift=None, expect_contract=True, expect_logic=False
     ),
-    "table-skip-fail": CheckCase(
-        materialized="table",
-        on_schema_drift=FAIL,
-        contract_enforced=True,
-        inspected=None,
-        expect_drift_check=True,
-        expect_contract_check=True,
+    "st-create-ignore": _streaming_table(
+        CREATE, IGNORE, expect_drift=None, expect_contract=True, expect_logic=False
     ),
-    # A table without a contract has none to check.
-    "table-no-contract": CheckCase(
-        materialized="table",
-        on_schema_drift=FAIL,
-        contract_enforced=False,
-        inspected=None,
-        expect_drift_check=True,
-        expect_contract_check=False,
+    "st-restart-fail": _streaming_table(
+        RESTART, FAIL, expect_drift=ALL, expect_contract=True, expect_logic=False
+    ),
+    "st-restart-ignore": _streaming_table(
+        RESTART, IGNORE, expect_drift=COLUMNS, expect_contract=True, expect_logic=False
+    ),
+    "st-skip-fail": _streaming_table(
+        SKIP, FAIL, expect_drift=ALL, expect_contract=True, expect_logic=True
     ),
     # The one intentional gap: a skip under 'ignore' enforces nothing.
-    "st-skip-ignore": CheckCase(
-        materialized="streaming_table",
-        on_schema_drift=IGNORE,
-        contract_enforced=False,
-        inspected=HEALTHY,
-        expect_drift_check=False,
-        expect_contract_check=False,
+    "st-skip-ignore": _streaming_table(
+        SKIP, IGNORE, expect_drift=None, expect_contract=False, expect_logic=False
     ),
-    "table-skip-ignore": CheckCase(
-        materialized="table",
-        on_schema_drift=IGNORE,
-        contract_enforced=True,
-        inspected=None,
-        expect_drift_check=False,
-        expect_contract_check=False,
+    # A table with an enforced contract. Its CTAS runs the contract check when it builds, so
+    # enforce_checks runs it only for a skip.
+    "table-contract-create-fail": _table(
+        CREATE, FAIL, True, expect_drift=None, expect_contract=False, expect_logic=False
     ),
-    # A restart runs the drift check under both settings. It doesn't run the contract check here:
-    # streaming_table.sql runs it on every action, restart included, so a restart is still checked.
-    # If this starts failing, a contract check was added to decide_action's restart path. Confirm
-    # it isn't a duplicate of the one in streaming_table.sql before updating the expectation.
-    "st-restart-fail": CheckCase(
-        materialized="streaming_table",
-        on_schema_drift=FAIL,
-        contract_enforced=False,
-        inspected=TERMINAL,
-        expect_drift_check=True,
-        expect_contract_check=False,
+    "table-contract-create-ignore": _table(
+        CREATE, IGNORE, True, expect_drift=None, expect_contract=False, expect_logic=False
     ),
-    "st-restart-ignore": CheckCase(
-        materialized="streaming_table",
-        on_schema_drift=IGNORE,
-        contract_enforced=False,
-        inspected=TERMINAL,
-        expect_drift_check=True,
-        expect_contract_check=False,
+    "table-contract-skip-fail": _table(
+        SKIP, FAIL, True, expect_drift=ALL, expect_contract=True, expect_logic=False
+    ),
+    "table-contract-skip-ignore": _table(
+        SKIP, IGNORE, True, expect_drift=None, expect_contract=False, expect_logic=False
+    ),
+    # A table without a contract has none to check.
+    "table-no-contract-create": _table(
+        CREATE, FAIL, False, expect_drift=None, expect_contract=False, expect_logic=False
+    ),
+    "table-no-contract-skip-fail": _table(
+        SKIP, FAIL, False, expect_drift=ALL, expect_contract=False, expect_logic=False
+    ),
+    "table-no-contract-skip-ignore": _table(
+        SKIP, IGNORE, False, expect_drift=None, expect_contract=False, expect_logic=False
+    ),
+    # A streaming_source has a drift check and no contract check.
+    "source-create": _streaming_source(
+        CREATE, FAIL, expect_drift=None, expect_contract=False, expect_logic=False
+    ),
+    "source-skip-fail": _streaming_source(
+        SKIP, FAIL, expect_drift=ALL, expect_contract=False, expect_logic=False
+    ),
+    "source-skip-ignore": _streaming_source(
+        SKIP, IGNORE, expect_drift=None, expect_contract=False, expect_logic=False
     ),
 }
 
 
 @pytest.mark.parametrize("case", CHECK_CASES.values(), ids=CHECK_CASES.keys())
-def test_contract_check_accompanies_drift_check(case: CheckCase):
-    # A model built from yml columns is checked against its contract whenever it is checked for
-    # drift. The exception is a skip under 'ignore', which enforces nothing.
-    checks = []
+def test_enforce_checks_runs_the_checks_in_its_table(case: CheckCase):
+    contract_checks = []
 
-    _, adapter = _render_decide_action(
-        config={
-            "materialized": case.materialized,
-            "on_schema_drift": case.on_schema_drift,
-            "contract": SimpleNamespace(enforced=case.contract_enforced),
-        },
-        existing=relation("my_model"),
-        inspected=case.inspected,
-        recoverable=case.materialized == "streaming_table",
-        contract_checks=checks,
+    _, adapter = _run_checks(
+        config=case.config,
+        recoverable=case.recoverable,
+        has_select_query=case.has_select_query,
+        contract_checks=contract_checks,
+        **{"existing": relation("my_model"), **case.situation},
     )
 
-    calls = [name for name, _, _ in adapter.method_calls]
-    assert ("check_schema_drift" in calls) is case.expect_drift_check
-    assert bool(checks) is case.expect_contract_check
+    drift_check = adapter.check_schema_drift.call_args
+    # check_schema_drift(existing, temp, metadata, with, distributed_by, enforce, connector, ...)
+    assert (drift_check.args[5] if drift_check else None) == case.expect_drift
+    assert bool(contract_checks) is case.expect_contract
+    assert adapter.check_logic_drift.called is case.expect_logic
+
+
+def test_invalid_on_schema_drift_raises_only_when_an_existing_table_is_checked():
+    config = {"materialized": "streaming_table", "on_schema_drift": "warn"}
+    with pytest.raises(CompilationError, match="Invalid value for on_schema_drift"):
+        _run_checks(config=config, existing=relation("my_model"), **SKIP)
+    # A create checks nothing against an existing table, so the setting isn't consulted.
+    _run_checks(config=config, existing=None, inspected=None)

@@ -189,7 +189,7 @@ def test_drift_queries_picks_the_models_drift_queries():
 # -- Shared faker source feeding the table / streaming_table models --
 #
 # Intentionally UNBOUNDED (no `number-of-rows`). The streaming_table that reads
-# from this source is recoverable: on a re-run, decide_action classifies its
+# from this source is recoverable: on a re-run, plan_action classifies its
 # long-running INSERT and restarts it if the statement is missing or terminal.
 # A bounded faker source makes that INSERT *complete* (reach a terminal phase),
 # which would turn a no-change second run into a restart and break
@@ -508,11 +508,10 @@ select order_id, price from {{ ref('source_for_drift') }}
 class TestIgnoreSchemaDrift(ConfluentFixtures):
     """When on_schema_drift='ignore', drift should not be detected or cause errors.
 
-    Tested on the cheap CTAS table only: on_schema_drift='ignore' short-circuits
-    decide_action *before* any drift check runs (helpers.sql), so the
-    behavior is identical for every materialization and the drift kind (columns
-    vs options) is irrelevant — the check never fires. No need to pay for a
-    live streaming_table to re-prove the same branch.
+    Tested on the cheap CTAS table only: on_schema_drift='ignore' makes enforce_checks skip
+    the drift check on a skip (helpers.sql), so the behavior is identical for every
+    materialization and the drift kind (columns vs options) is irrelevant — the check never
+    fires. No need to pay for a live streaming_table to re-prove the same branch.
     """
 
     @pytest.fixture(scope="class")
@@ -595,7 +594,7 @@ class TestStreamingRestartUnderIgnore(ConfluentFixtures):
     def test_restart_under_ignore_raises_on_column_drift(self, project, dbt_profile_data):
         """Regression: missing INSERT + drifted columns under 'ignore' must surface a drift error
         before the INSERT is re-submitted."""
-        # Force the missing-statement state deterministically so decide_action
+        # Force the missing-statement state deterministically so plan_action
         # takes the restart branch on the next run.
         label = dbt_profile_data["test"]["outputs"]["default"]["statement_label"]
         with project.adapter.connection_named("force_missing"):

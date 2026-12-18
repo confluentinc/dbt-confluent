@@ -130,51 +130,38 @@ WITH (
 {% endmacro %}
 
 
-{% macro decide_action(existing_relation, has_select_query=true, recoverable=false, current_sql=none) %}
-  {# Decide what to do for an existing-relation materialization, perform the
-     side effects that decision implies, and return the action so the caller
-     can skip its own DDL/INSERT blocks. Returns one of:
-       'create'  — build from scratch. `_prepare_create` has already dropped
-                   the existing relation (on --full-refresh) or cleared
-                   orphaned statements (fresh build); the caller just creates.
-       'restart' — the table is intact and matches; only the long-running
-                   statement is missing or terminal. `_prepare_restart` has
-                   re-verified the columns and deleted the dead statement; the
-                   caller skips its DDL and re-submits the statement.
+{% macro plan_action(existing_relation, recoverable=false) %}
+  {# Decide what to do for an existing-relation materialization, and change nothing. A
+     materialization runs three steps in order: plan_action, then enforce_checks, then
+     prepare_action. Returns {'action': ..., 'inspected': ...}, where action is one of:
+       'create'  — build from scratch: there's no relation, or this is a --full-refresh.
+       'restart' — the table is intact and matches; only the long-running statement is
+                   missing or terminal.
        'skip'    — relation exists, schema matches, statement is healthy.
 
      `recoverable` opts a materialization into the 'restart' branch. Only
      `streaming_table` is recoverable today; other materializations either
      don't have a long-running statement to restart (`table`, `view`) or
      can't be safely restarted without dropping the table (`streaming_source`).
-     `recoverable` also opts into the SQL logic check: the statement is looked up
-     once, here, and `_enforce_schema_drift` compares a healthy statement's SQL
-     with current_sql, the SQL the caller would submit for it on this run.
+     `recoverable` also opts into the SQL logic check, which needs the statement's SQL.
 
-     has_select_query: true if the model SQL is a SELECT (table,
-     streaming_table), false if it's column definitions (streaming_source). #}
+     inspected is that statement's StatementInspection, looked up here once (a read-only API
+     call) and reused by enforce_checks. none when it wasn't looked up: the materialization
+     isn't recoverable, there's no relation, or this is a --full-refresh. #}
   {% set inspected = none %}
   {% if recoverable and existing_relation and not should_full_refresh() %}
     {% set inspected = adapter.inspect_statement(get_statement_name()) %}
   {% endif %}
   {% set action = _classify_action(existing_relation, inspected) %}
-  {% if action == 'create' %}
-    {{ _prepare_create(existing_relation) }}
-  {% elif action == 'restart' %}
-    {{ _prepare_restart(existing_relation, has_select_query) }}
-  {% else %}
-    {{ _prepare_skip(existing_relation, has_select_query, inspected, current_sql) }}
-  {% endif %}
-  {{ return(action) }}
+  {{ return({'action': action, 'inspected': inspected}) }}
 {% endmacro %}
 
 
 {% macro _classify_action(existing_relation, inspected) %}
   {# Pure decision: return the action from state already read, no mutations.
-     inspected is decide_action's inspect_statement result, or none when the
+     inspected is plan_action's inspect_statement result, or none when the
      materialization isn't recoverable. The on_schema_drift config does not
-     affect the action — it only changes which drift the _prepare_* steps
-     enforce — so it is validated there, not here. #}
+     affect the action — it only changes which checks enforce_checks runs. #}
   {% if not existing_relation %}
     {{ return('create') }}
   {% endif %}
@@ -185,6 +172,97 @@ WITH (
     {{ return('restart') }}
   {% endif %}
   {{ return('skip') }}
+{% endmacro %}
+
+
+{% macro enforce_checks(plan, existing_relation, has_select_query=true, current_sql=none) %}
+  {# Run the checks a model must pass before anything is changed, raising on the first
+     failure. Every check's condition is in this one macro:
+
+       action   on_schema_drift  schema drift check   contract check  SQL logic check
+       create   either           no                   yes (a)         no
+       restart  fail             yes, all             yes             no (b)
+       restart  ignore           yes, columns only    yes             no
+       skip     fail             yes, all             yes             yes (c)
+       skip     ignore           no                   no (d)          no
+
+     Checks run in the order drift, contract, logic. A column change also changes the SQL, and
+     the schema check names it, so it goes first and the logic check never masks it.
+
+     schema drift check: the table against what the model would produce (columns, WITH options,
+       distribution). It needs an existing table, so never on 'create'. A restart checks columns
+       even under 'ignore': the re-submitted INSERT names the yml columns, so Flink rejects a
+       column the table lacks and fills a table column the model no longer selects with NULL,
+       without an error. Benign options or distribution drift is fine there.
+     contract check: dbt's, that the SELECT returns the yml's columns by name, count and type.
+       Only a model built from yml columns has a contract (a `streaming_table`, or a `table`
+       with an enforced contract), and only one with a SELECT. It also covers a `streaming_table`
+       restart, whose INSERT names only the yml columns, and the drift check compares the table
+       with the yml, not the SELECT: a column dropped from the yml but still in the SELECT
+       and the table would be left out of the INSERT and filled with NULL.
+       (a) A `table` is built by a CTAS that runs the check itself (see
+           render_contract_columns_and_reproject_sql). A skipped model builds nothing, so
+           nothing else would run it.
+       (d) A skip under 'ignore' enforces nothing, so a SELECT that has diverged from the yml
+           is tolerated.
+     SQL logic check: raises if the running statement isn't running current_sql. Only for a
+       healthy statement of a recoverable materialization (b: a dead statement is re-submitted
+       with the current SQL, so fixing a FAILED statement's SQL doesn't need --full-refresh).
+       (c) Not in --empty or --sample runs: they rewrite each ref()/source() in the compiled
+           SQL, so it can't be compared.
+
+     plan is plan_action's result. current_sql is the SQL the caller would submit for the
+     long-running statement on this run, or none to skip the logic check. on_schema_drift is
+     validated here, the single place it is consumed. #}
+  {% set action = plan.action %}
+  {% set on_schema_drift = config.get('on_schema_drift', 'fail') %}
+  {% if action != 'create' and on_schema_drift not in ['fail', 'ignore'] %}
+    {% set msg = "Invalid value for on_schema_drift ('%s'). Expected 'ignore' or 'fail'." % on_schema_drift %}
+    {% do exceptions.raise_compiler_error(msg) %}
+  {% endif %}
+  {% set strict = on_schema_drift == 'fail' %}
+  {% set materialized = config.get('materialized') %}
+
+  {% if action != 'create' %}
+    {% if strict %}
+      {{ check_for_schema_drift(existing_relation, has_select_query) }}
+    {% elif action == 'restart' %}
+      {{ check_for_schema_drift(existing_relation, has_select_query, enforce='columns') }}
+    {% endif %}
+  {% endif %}
+
+  {% set has_contract = has_select_query
+                        and (materialized == 'streaming_table' or config.get('contract').enforced) %}
+  {% set ctas_checks_it = action == 'create' and materialized == 'table' %}
+  {% set skipped_unchecked = action == 'skip' and not strict %}
+  {% if has_contract and not ctas_checks_it and not skipped_unchecked %}
+    {% do get_assert_columns_equivalent(sql) %}
+  {% endif %}
+
+  {% if action == 'skip' and strict and plan.inspected and current_sql is not none
+        and not flags.EMPTY and not invocation_args_dict.get('sample') %}
+    {% do adapter.check_logic_drift(existing_relation, get_statement_name(), plan.inspected.sql, current_sql) %}
+  {% endif %}
+{% endmacro %}
+
+
+{% macro prepare_action(action, existing_relation) %}
+  {# Make the state changes an action implies, so the caller can then run its own DDL and
+     INSERT blocks (or skip them, on 'skip'). Run after enforce_checks: a failed check
+     leaves the existing table and statement alone. #}
+  {% if action == 'create' %}
+    {{ _prepare_create(existing_relation) }}
+  {% elif action == 'restart' %}
+    {{ log("Statement for " ~ existing_relation ~ " is missing or in a terminal phase. Re-submitting (no full refresh required).", info=True) }}
+    {# Delete the dead statement so the caller can re-submit it under its name.
+       expect_exists=false: plan_action already inspected this statement (and
+       warned if a pool-scoped 403 surfaced there), so a 403 on this delete is a
+       duplicate — suppress its loud warning. A terminal statement still exists and
+       deletes normally. #}
+    {{ delete_statement_if_exists(get_statement_name(), expect_exists=false) }}
+  {% else %}
+    {{ log("Relation " ~ existing_relation ~ " already exists. Skipping. Use --full-refresh to recreate.", info=True) }}
+  {% endif %}
 {% endmacro %}
 
 
@@ -205,89 +283,6 @@ WITH (
        adapter would otherwise emit for a pool-scoped 403. #}
     {{ delete_statement_if_exists(get_statement_name(), expect_exists=false) }}
     {{ delete_statement_if_exists(get_statement_name('-ddl'), expect_exists=false) }}
-  {% endif %}
-{% endmacro %}
-
-
-{% macro _prepare_restart(existing_relation, has_select_query) %}
-  {# Side effects for the 'restart' action: re-verify the schema, then delete the dead statement
-     so the caller can re-submit it. Re-submitting INSERT against the existing table is only safe
-     if the columns still match: the INSERT names the yml columns, so Flink rejects a column the
-     table lacks, and fills a table column the model no longer selects with NULL, without an
-     error. So we enforce a columns check even under on_schema_drift='ignore'.
-
-     The restart path deliberately runs no SQL logic check: a dead statement, terminal or
-     missing, is re-submitted with the model's current SQL. Fixing a FAILED statement's SQL, or
-     stopping a statement to change it, must still recover without --full-refresh, and deleting
-     the statement would get around a check here anyway. The re-submitted INSERT has no starting
-     offset (existing behavior), so it re-reads its sources from the earliest offset, unless a
-     source sets scan.startup.mode. #}
-  {{ _enforce_schema_drift(existing_relation, has_select_query, restart=true) }}
-  {{ log("Statement for " ~ existing_relation ~ " is missing or in a terminal phase. Re-submitting (no full refresh required).", info=True) }}
-  {# expect_exists=false: decide_action already inspected this statement (and
-     warned if a pool-scoped 403 surfaced there), so a 403 on this delete is a
-     duplicate — suppress its loud warning. A terminal statement still exists and
-     deletes normally. #}
-  {{ delete_statement_if_exists(get_statement_name(), expect_exists=false) }}
-{% endmacro %}
-
-
-{% macro _prepare_skip(existing_relation, has_select_query, inspected=none, current_sql=none) %}
-  {# Side effects for the 'skip' action: enforce schema drift (and, given the
-     inspected statement and the current SQL, SQL logic drift), then log. #}
-  {{ _enforce_schema_drift(existing_relation, has_select_query, restart=false, inspected=inspected, current_sql=current_sql) }}
-  {{ log("Relation " ~ existing_relation ~ " already exists. Skipping. Use --full-refresh to recreate.", info=True) }}
-{% endmacro %}
-
-
-{% macro _enforce_schema_drift(existing_relation, has_select_query, restart, inspected=none, current_sql=none) %}
-  {# Run the drift check appropriate to the on_schema_drift config:
-       'fail'   — full check (columns + options + distribution); raises on any drift. Then,
-                  given the inspected statement and the current SQL (the skip path of a
-                  recoverable materialization), the SQL logic check: raises if the statement
-                  isn't running current_sql. Schema first, so a column change (which changes the
-                  SQL too) keeps its more specific error. Not in --empty or --sample runs: they
-                  rewrite each ref()/source() in the compiled SQL, so it can't be compared.
-                  A skipped model also gets dbt's contract check (the build path runs its own),
-                  after the schema check and before the logic check.
-       'ignore' — no check, except the restart path still needs a columns-only check (benign
-                  options/distribution drift is fine, but a column mismatch would make the
-                  re-submitted INSERT fail at Flink, or write NULL into a table column the model
-                  no longer selects). No logic check, and no contract check on a skipped
-                  model: a healthy skip enforces nothing under 'ignore', so a SELECT that has
-                  diverged from the yml is tolerated.
-     Validated here, the single place on_schema_drift is consumed. #}
-  {% set on_schema_drift = config.get('on_schema_drift', 'fail') %}
-  {% if on_schema_drift == 'fail' %}
-    {{ check_for_schema_drift(existing_relation, has_select_query) }}
-    {% if not restart %}
-      {{ _assert_select_matches_contract(has_select_query) }}
-    {% endif %}
-    {% if inspected and current_sql is not none and not flags.EMPTY and not invocation_args_dict.get('sample') %}
-      {% do adapter.check_logic_drift(existing_relation, get_statement_name(), inspected.sql, current_sql) %}
-    {% endif %}
-  {% elif on_schema_drift == 'ignore' %}
-    {% if restart %}
-      {{ check_for_schema_drift(existing_relation, has_select_query, enforce='columns') }}
-    {% endif %}
-  {% else %}
-    {% set msg = "Invalid value for on_schema_drift ('%s'). Expected 'ignore' or 'fail'." % on_schema_drift %}
-    {% do exceptions.raise_compiler_error(msg) %}
-  {% endif %}
-{% endmacro %}
-
-
-{% macro _assert_select_matches_contract(has_select_query) %}
-  {# dbt's contract check, for a model that is being skipped. A model that is built runs it in its
-     own DDL (see render_contract_columns_and_reproject_sql, and streaming_table.sql, which also
-     runs it on 'restart'). A skipped one builds nothing, and the drift check compares the table
-     with the yml, not the SELECT, so without this a SELECT that no longer returns the yml's
-     columns would pass unnoticed. Only a model built from yml columns has a contract to check;
-     any other model's SELECT is what the drift check compares. Not run under
-     on_schema_drift='ignore', which enforces nothing on a healthy skip. #}
-  {% if has_select_query
-        and (config.get('materialized') == 'streaming_table' or config.get('contract').enforced) %}
-    {% do get_assert_columns_equivalent(sql) %}
   {% endif %}
 {% endmacro %}
 
