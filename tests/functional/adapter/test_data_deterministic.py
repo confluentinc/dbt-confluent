@@ -57,6 +57,11 @@ models:
               name: stores_every_failure
               config:
                 store_failures: true
+          - not_null:
+              name: stores_every_failure_in_a_view
+              config:
+                store_failures: true
+                store_failures_as: view
       - name: ok
         data_tests:
           - not_null:
@@ -126,14 +131,18 @@ class TestDataTestsAreDeterministic(ConfluentFixtures):
         assert f"time limit of {TEST_TIME_LIMIT_SECS} s" in message
         assert f"{PROFILE_TIME_LIMIT_SECS} s" not in message
 
+    # A table is filled by a snapshot CTAS; a view stores the failing-rows query itself.
+    @pytest.mark.parametrize(
+        "test_name", ["stores_every_failure", "stores_every_failure_in_a_view"]
+    )
     def test_store_failures_stores_every_failing_row(
-        self, project: TestProjInfo, relation_namespace: str
+        self, project: TestProjInfo, relation_namespace: str, test_name: str
     ) -> None:
-        result = run_test("stores_every_failure", expect_pass=False)
+        result = run_test(test_name, expect_pass=False)
 
         assert result.status == "fail"
         assert result.failures == NULL_ID_ROWS
-        # The failures table is named after the test, under this class's relation prefix.
-        failures_table = relation(project, f"{relation_namespace}stores_every_failure")
-        stored = snapshot_query(project, f"select * from {failures_table}", fetch="all")
+        # The failures relation is named after the test, under this class's relation prefix.
+        failures = relation(project, f"{relation_namespace}{test_name}")
+        stored = snapshot_query(project, f"select * from {failures}", fetch="all")
         assert len(stored) == NULL_ID_ROWS
