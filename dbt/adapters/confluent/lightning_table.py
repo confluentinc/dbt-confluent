@@ -56,9 +56,13 @@ class LightningTableDesiredState:
         """Validate `config` (`True`, or a mapping whose only key is `description`) and resolve
         the description: an explicit `description` wins, else the model's dbt `description`.
 
-        Raises `CompilationError` on anything malformed. The description is never truncated or
-        stripped (what the user wrote is what's sent); but a missing or whitespace-only one is
-        rejected here, which the driver's own length check doesn't do.
+        Raises `CompilationError` on anything malformed. The description is never truncated, but
+        leading and trailing whitespace is trimmed, once, here: a YAML block scalar (`>` or `|`)
+        ends in a newline, and the server may normalize that away, which would otherwise make the
+        live description differ from the desired one and cause an update on every run. The blank
+        and length checks, the comparison with the live description and the request all see the
+        trimmed text. A missing or whitespace-only description is rejected, which the driver's own
+        length check doesn't do.
         """
         require_positive_feature_config("lightning_table", config)
         if config is True:
@@ -77,13 +81,30 @@ class LightningTableDesiredState:
                 f"(allowed keys: {', '.join(sorted(_LIGHTNING_TABLE_CONFIG_KEYS))}); "
                 f"got {config!r}."
             )
-        if description is None:
+        explicit = description is not None
+        if not explicit:
             description = model_description
         fix = (
             "Add a `description` to the model, or set `lightning_table.description`, of at most "
             f"{MAX_DESCRIPTION_LENGTH} characters."
         )
-        if not isinstance(description, str) or not description.strip():
+        if isinstance(description, str):
+            description = description.strip()
+            if not description and explicit:
+                raise CompilationError(
+                    "'lightning_table.description' is blank (empty or only whitespace). An "
+                    "explicit description is never replaced by the model's: give it text, or "
+                    "remove it to use the model's `description`."
+                )
+            if not description and model_description:
+                # A model with no description is "" in dbt, not blank text: that gets the generic
+                # message below. This is a description that exists but is only whitespace.
+                raise CompilationError(
+                    "The model's `description` is blank (only whitespace), so there is no "
+                    "description for the lightning table. Give the model a description, or set "
+                    f"`lightning_table.description` (at most {MAX_DESCRIPTION_LENGTH} characters)."
+                )
+        if not isinstance(description, str) or not description:
             raise CompilationError(f"A lightning table needs a non-blank description. {fix}")
         try:
             validate_description(description)

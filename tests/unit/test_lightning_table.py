@@ -78,8 +78,13 @@ class TestFromSpec:
             ({"description": "explicit"}, "model desc", "explicit"),
             ({"description": "explicit"}, None, "explicit"),
             ({"description": None}, "model desc", "model desc"),
-            (True, "  padded  ", "  padded  "),  # sent unstripped
+            (True, "  padded  ", "padded"),  # leading and trailing whitespace is trimmed
+            (True, "folded yaml block\n", "folded yaml block"),  # `>` / `|` scalars end in "\n"
+            ({"description": "\n explicit \r\n\t"}, "model desc", "explicit"),
+            (True, "inner  spacing\nis kept\n", "inner  spacing\nis kept"),
             (True, "x" * 2048, "x" * 2048),
+            (True, "x" * 2048 + "\n\n", "x" * 2048),  # the limit applies to the trimmed text
+            (True, "  " + "x" * 2048 + "  ", "x" * 2048),
         ],
     )
     def test_resolves_description(self, config, model_description, expected):
@@ -96,10 +101,20 @@ class TestFromSpec:
             ({"descripton": "typo"}, "d", "unknown key.*descripton.*Allowed keys: description"),
             (True, None, "non-blank description"),
             (True, "", "non-blank description"),
-            (True, "  \n", "non-blank description"),
-            ({"description": "  "}, "model desc", "non-blank description"),
+            # The model's own description is blank: say so, and where to fix it.
+            (True, "  \n", "model's `description` is blank.*set `lightning_table.description`"),
+            ({"description": None}, "  ", "model's `description` is blank"),
+            # An explicit blank description is never replaced by the model's: say that.
+            (
+                {"description": "  "},
+                "model desc",
+                r"'lightning_table.description' is blank.*never replaced by the model's",
+            ),
+            ({"description": ""}, "model desc", "'lightning_table.description' is blank"),
+            ({"description": "\n\t "}, None, "'lightning_table.description' is blank"),
             ({"description": 5}, "d", "non-blank description"),
             (True, "x" * 2049, "2049 characters.*at most 2048"),
+            (True, "x" * 2049 + "\n", "2049 characters.*at most 2048"),  # counted after trimming
         ],
     )
     def test_rejects(self, config, model_description, match):
@@ -160,6 +175,31 @@ class TestReconcile:
         if warns:
             text = logger.warning.call_args.args[0]
             assert "DEGRADED" in text and "lagging" in text and "Fix it." in text
+
+    @pytest.mark.parametrize(
+        ("live", "model_description"),
+        [("same", "same\n"), ("same", "  same  "), ("same", "same\r\n\n")],
+    )
+    def test_description_differing_only_in_surrounding_whitespace_never_updates(
+        self, handle, api, rel, live, model_description
+    ):
+        """The server may normalize trailing whitespace; a description that differs from the live
+        one only by that must not cause an update on every run."""
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic(live)
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, model_description)
+        api.update.assert_not_called()
+        api.enable.assert_not_called()
+
+    def test_untrimmed_live_description_is_updated_once_to_the_trimmed_one(self, handle, api, rel):
+        api.get.side_effect = None
+        api.get.return_value = make_rtce_topic("same\n")
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "same")
+        api.update.assert_called_once_with("my_table", description="same")
+
+    def test_enable_sends_the_trimmed_description(self, handle, api, rel):
+        lightning_table.reconcile_lightning_table_config(handle, rel, True, "model desc\n")
+        api.enable.assert_called_once_with("my_table", description="model desc")
 
     def test_changed_description_updates(self, handle, api, rel):
         api.get.side_effect = None
