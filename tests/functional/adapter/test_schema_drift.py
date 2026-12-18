@@ -28,7 +28,7 @@ from collections import defaultdict
 import pytest
 
 from dbt.adapters.confluent.impl import ConfluentAdapter
-from dbt.tests.util import run_dbt, set_model_file
+from dbt.tests.util import run_dbt, set_model_file, write_file
 from tests.flink_option_values import FLINK_REPORTED_VALUES
 from tests.functional.adapter._helpers import (
     SubmittedStatement,
@@ -224,6 +224,19 @@ TABLE_MODEL_EXTRA_COLUMN = """
 select order_id, price, order_time, order_id as duplicate_col from {{ ref('source_for_drift') }}
 """
 
+# The column the *_REMOVED / *_DROPPED fixtures below leave out, and that the drift error names.
+DROPPED_COLUMN = "order_time"
+COLUMN_REMOVED_MESSAGE = f"column removed: '{DROPPED_COLUMN}'"
+
+
+def without(text: str, fragment: str) -> str:
+    """text with fragment removed, which must be there."""
+    assert fragment in text, f"{fragment!r} not found"
+    return text.replace(fragment, "")
+
+
+TABLE_MODEL_COLUMN_REMOVED = without(TABLE_MODEL, f", {DROPPED_COLUMN}")
+
 # -- Streaming table models --
 
 STREAMING_TABLE_MODEL = """
@@ -232,14 +245,6 @@ STREAMING_TABLE_MODEL = """
     with={'changelog.mode': 'upsert'},
 ) }}
 select order_id, price, order_time from {{ ref('source_for_drift') }}
-"""
-
-STREAMING_TABLE_MODEL_EXTRA_COLUMN = """
-{{ config(
-    materialized='streaming_table',
-    with={'changelog.mode': 'upsert'},
-) }}
-select order_id, price, order_time, order_id as duplicate_col from {{ ref('source_for_drift') }}
 """
 
 STREAMING_TABLE_MODELS_YML = """
@@ -257,6 +262,13 @@ models:
       - name: order_time
         data_type: timestamp(3)
 """
+
+# The yml no longer declares the dropped column, though the SELECT still returns it and the table
+# has it.
+STREAMING_TABLE_MODELS_YML_COLUMN_DROPPED = without(
+    STREAMING_TABLE_MODELS_YML,
+    f"      - name: {DROPPED_COLUMN}\n        data_type: timestamp(3)\n",
+)
 
 # -- Streaming source models --
 
@@ -392,6 +404,9 @@ class TestSchemaDriftDetection(ConfluentFixtures):
         assert dry_run_models(submitted) == {"my_streaming_table"}
         assert not drift_temp_tables_created(submitted, project.adapter, "my_streaming_table")
 
+    # DBT-43 requirement: Added and removed SELECT columns are still reported as drift.
+    # (Added column: table and streaming_source SELECTs. Yml-built streaming_table: a column
+    # dropped from the yml. Removed SELECT column: test_removed_select_column_drift_detected.)
     def test_column_drift_detected(self, project):
         """Every materialization drifted at once, asserted in a single run.
 
@@ -402,8 +417,9 @@ class TestSchemaDriftDetection(ConfluentFixtures):
         detection logic is unit-tested.
         """
         set_model_file(project, relation(project, "my_table"), TABLE_MODEL_EXTRA_COLUMN)
-        set_model_file(
-            project, relation(project, "my_streaming_table"), STREAMING_TABLE_MODEL_EXTRA_COLUMN
+        # The streaming_table is built from its yml, so its drift is a yml change.
+        write_file(
+            STREAMING_TABLE_MODELS_YML_COLUMN_DROPPED, project.project_root, "models", "models.yml"
         )
         set_model_file(
             project, relation(project, "my_source"), STREAMING_SOURCE_MODEL_EXTRA_COLUMN
@@ -419,8 +435,19 @@ class TestSchemaDriftDetection(ConfluentFixtures):
             assert_tables_absent(project, *self._drift_temp_tables(project))
         finally:
             set_model_file(project, relation(project, "my_table"), TABLE_MODEL)
-            set_model_file(project, relation(project, "my_streaming_table"), STREAMING_TABLE_MODEL)
+            write_file(STREAMING_TABLE_MODELS_YML, project.project_root, "models", "models.yml")
             set_model_file(project, relation(project, "my_source"), STREAMING_SOURCE_MODEL)
+
+    # DBT-43 requirement: Added and removed SELECT columns are still reported as drift.
+    def test_removed_select_column_drift_detected(self, project):
+        """my_table's SELECT drops DROPPED_COLUMN, which the table still has."""
+        set_model_file(project, relation(project, "my_table"), TABLE_MODEL_COLUMN_REMOVED)
+        try:
+            result = run_dbt(["run"], expect_pass=False)
+            assert_drift_error(result, "my_table")
+            assert COLUMN_REMOVED_MESSAGE in get_result_by_name(result, "my_table").message
+        finally:
+            set_model_file(project, relation(project, "my_table"), TABLE_MODEL)
 
 
 class TestTableFullRefreshFixesDrift(ConfluentFixtures):
@@ -529,15 +556,6 @@ STREAMING_TABLE_MODEL_IGNORE = """
 select order_id, price, order_time from {{ ref('source_for_drift') }}
 """
 
-STREAMING_TABLE_MODEL_IGNORE_COLUMN_DROPPED = """
-{{ config(
-    materialized='streaming_table',
-    with={'changelog.mode': 'upsert'},
-    on_schema_drift='ignore',
-) }}
-select order_id, price from {{ ref('source_for_drift') }}
-"""
-
 
 class TestStreamingRestartUnderIgnore(ConfluentFixtures):
     """on_schema_drift='ignore' suppresses *benign* drift, not load-bearing
@@ -572,6 +590,8 @@ class TestStreamingRestartUnderIgnore(ConfluentFixtures):
         run_dbt(["run", "--full-refresh"])
         yield
 
+    # DBT-43 requirement: Added and removed SELECT columns are still reported as drift.
+    # (Removed column, on the restart path that runs even under on_schema_drift='ignore'.)
     def test_restart_under_ignore_raises_on_column_drift(self, project, dbt_profile_data):
         """Regression: missing INSERT + drifted columns under 'ignore' must surface a drift error
         before the INSERT is re-submitted."""
@@ -583,13 +603,16 @@ class TestStreamingRestartUnderIgnore(ConfluentFixtures):
             for stmt in conn.handle.list_statements(label=label):
                 project.adapter.delete_statement(stmt.name)
 
-        set_model_file(
-            project,
-            relation(project, "my_streaming_table"),
-            STREAMING_TABLE_MODEL_IGNORE_COLUMN_DROPPED,
+        write_file(
+            STREAMING_TABLE_MODELS_YML_COLUMN_DROPPED, project.project_root, "models", "models.yml"
         )
-        result = run_dbt(["run"], expect_pass=False)
-        assert_drift_error(result, "my_streaming_table")
+        try:
+            result = run_dbt(["run"], expect_pass=False)
+            assert_drift_error(result, "my_streaming_table")
+            message = get_result_by_name(result, "my_streaming_table").message
+            assert COLUMN_REMOVED_MESSAGE in message
+        finally:
+            write_file(STREAMING_TABLE_MODELS_YML, project.project_root, "models", "models.yml")
 
 
 class TestInvalidOnSchemaChange(ConfluentFixtures):
@@ -1017,7 +1040,15 @@ class TestYmlStreamingTableNullabilityAndTypes(ConfluentFixtures):
         assert dry_run_models(submitted) == {"yml_streaming_table"}
         assert not drift_temp_tables_created(submitted, project.adapter, "yml_streaming_table")
 
-    def test_yml_type_mismatch_drifts(self, project):
+    # DBT-43 requirement: For a yml-built table, an unchanged model re-runs clean even when the
+    # SELECT's length, precision or nested nullability differs from the yml's.
+    # (The SELECT's type changes behind an unchanged yml type: not schema drift. The rest of
+    # the requirement is in test_yml_declared_type_drift.py.)
+    def test_select_type_change_is_not_schema_drift(self, project):
+        """The table stores the yml's types, so a SELECT type change behind an unchanged yml type
+        isn't schema drift (DBT-43). The running INSERT's SQL did change, so SQL logic drift
+        reports it instead. A yml-only type change is schema drift:
+        test_yml_declared_type_drift.py."""
         set_model_file(
             project,
             relation(project, "yml_streaming_table"),
@@ -1025,17 +1056,10 @@ class TestYmlStreamingTableNullabilityAndTypes(ConfluentFixtures):
         )
         try:
             results = run_dbt(["run"], expect_pass=False)
-            assert_drift_error(results, "yml_streaming_table")
-            message = get_result_by_name(results, "yml_streaming_table").message
-            # The INSERT would accept DECIMAL(10, 2) into the yml's DECIMAL(12, 2), but the
-            # drift check compares the SELECT with the table, as the temp-table check did.
-            # Whether yml-built tables should compare against the yml types instead is a
-            # separate follow-up, not this change.
-            assert (
-                "column type: 'amount' existing='DECIMAL(12, 2)', expected='DECIMAL(10, 2)'"
-            ) in message
-            assert "'price'" not in message
-            assert "'qty'" not in message
+            result = get_result_by_name(results, "yml_streaming_table")
+            assert result.status.name == "Error"
+            assert "SQL logic drift detected" in result.message
+            assert "schema drift detected" not in result.message.lower()
         finally:
             set_model_file(
                 project, relation(project, "yml_streaming_table"), YML_STREAMING_TABLE_MODEL
@@ -1055,19 +1079,11 @@ select
 from {{ ref('source_for_drift') }}
 """
 
-# The key is now longer than the one the table stores.
-PROTOBUF_MAP_KEY_MODEL_DRIFTED = """
-{{ config(
-    materialized='streaming_table',
-    with={'changelog.mode': 'upsert', 'value.format': 'proto-registry'},
-) }}
-select
-  order_id,
-  cast(map[cast(cast(order_id as string) as varchar(10)), 1] as map<varchar(10), int>) as m
-from {{ ref('source_for_drift') }}
-"""
+PROTOBUF_MAP_KEY_YML_TYPE = "map<varchar(5), int>"
+# The yml's key is now longer than the one the table stores.
+PROTOBUF_MAP_KEY_YML_TYPE_DRIFTED = "map<varchar(10), int>"
 
-PROTOBUF_MAP_KEY_YML = """
+PROTOBUF_MAP_KEY_YML_TEMPLATE = """
 models:
   - name: protobuf_map_key
     columns:
@@ -1078,8 +1094,9 @@ models:
           - type: primary_key
             expression: "not enforced"
       - name: m
-        data_type: map<varchar(5), int>
+        data_type: {m_type}
 """
+PROTOBUF_MAP_KEY_YML = PROTOBUF_MAP_KEY_YML_TEMPLATE.format(m_type=PROTOBUF_MAP_KEY_YML_TYPE)
 
 
 class TestProtobufMapKey(ConfluentFixtures):
@@ -1108,9 +1125,16 @@ class TestProtobufMapKey(ConfluentFixtures):
         message = get_result_by_name(results, "protobuf_map_key").message
         assert message == "SKIP", f"protobuf_map_key was not skipped (message: {message})"
 
+    # DBT-43 requirement: A yml-only data_type change is reported as drift, naming the new yml type
+    # as expected.
     def test_longer_key_drifts(self, project):
-        set_model_file(
-            project, relation(project, "protobuf_map_key"), PROTOBUF_MAP_KEY_MODEL_DRIFTED
+        """Only the yml's key type changes, since the table stores the yml's types, not the
+        SELECT's."""
+        write_file(
+            PROTOBUF_MAP_KEY_YML_TEMPLATE.format(m_type=PROTOBUF_MAP_KEY_YML_TYPE_DRIFTED),
+            project.project_root,
+            "models",
+            "models.yml",
         )
         try:
             results = run_dbt(["run"], expect_pass=False)
@@ -1122,7 +1146,7 @@ class TestProtobufMapKey(ConfluentFixtures):
             ) in message
             assert "'order_id'" not in message
         finally:
-            set_model_file(project, relation(project, "protobuf_map_key"), PROTOBUF_MAP_KEY_MODEL)
+            write_file(PROTOBUF_MAP_KEY_YML, project.project_root, "models", "models.yml")
 
 
 # -- WITH option values Flink reports in its own form --
