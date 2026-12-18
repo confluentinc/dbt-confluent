@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import jinja2
 import pytest
 
+from dbt.adapters.confluent.execution_mode import select_query_execution_mode
 from dbt.adapters.confluent.impl import ConfluentAdapter, ConfluentRelation, DryRunColumns
 from tests.unit._helpers import relation
 
@@ -52,6 +53,7 @@ class _Harness:
             )
         )
         self.adapter.get_columns_from_dry_run.return_value = dry_run_result
+        self.adapter.select_query_execution_mode.side_effect = select_query_execution_mode
         self.adapter.get_relation.return_value = leaked
         self.existing = relation("my_model")
 

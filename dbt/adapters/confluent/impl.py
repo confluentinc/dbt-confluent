@@ -32,13 +32,10 @@ from dbt.adapters.sql import SQLAdapter
 
 from . import function_artifacts, functions, lightning_table, tableflow
 from .catalog import query_catalog_rows
-from .column_types import (
-    UnsupportedColumnTypeError,
-    castable_type,
-    reject_supplied_constructed_columns,
-)
-from .cte import ParsedUnitTestCtes, fixture_supplied_columns, parse_unit_test_ctes
+from .column_types import castable_type, reject_supplied_constructed_columns
+from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
+from .execution_mode import query_execution_mode, select_query_execution_mode
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
 from .option_values import option_values_match
@@ -419,6 +416,8 @@ class ConfluentAdapter(SQLAdapter):
         statement_name: str | None = None,
         compute_pool_id: str | None = None,
         statement_properties: dict[str, str | int | bool] | None = None,
+        read_to_completion: bool = False,
+        time_limited: bool = False,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         return self.connections.execute(
             sql=sql,
@@ -430,7 +429,43 @@ class ConfluentAdapter(SQLAdapter):
             statement_name=statement_name,
             compute_pool_id=compute_pool_id,
             statement_properties=statement_properties,
+            read_to_completion=read_to_completion,
+            time_limited=time_limited,
         )
+
+    @available
+    def select_query_execution_mode(
+        self, materialized: str | None, execution_mode: str | None
+    ) -> str | None:
+        """The execution mode the SELECT of a model of this `materialized` runs in, or
+        `execution_mode` (the model's config, or None for the profile's) for a materialization
+        that doesn't decide it. See `execution_mode.select_query_execution_mode`."""
+        return select_query_execution_mode(materialized, execution_mode)
+
+    @available
+    def get_unit_test_execution_mode(self, tested_node_unique_id: str) -> str:
+        """The execution mode a unit test of the model `tested_node_unique_id` runs in: the one
+        its materialization runs its SELECT in, else the model's `execution_mode` config, else the
+        profile's. Always a query mode: a DDL mode maps to its query mode.
+
+        The unit test node is built with a fresh config and a cut-down manifest, so the tested
+        model comes from the full manifest dbt registers on the adapter as its macro resolver.
+
+        Raises:
+            DbtRuntimeError: if the full manifest isn't available, or has no such node. The
+                profile's mode is not a safe guess: the two modes give different answers.
+        """
+        nodes = getattr(self.get_macro_resolver(), "nodes", None)
+        node = nodes.get(tested_node_unique_id) if nodes is not None else None
+        if node is None:
+            raise DbtRuntimeError(
+                f"Couldn't find the tested model '{tested_node_unique_id}' in the manifest, so "
+                "its materialization, which decides the unit test's execution mode, is unknown."
+            )
+        mode = select_query_execution_mode(
+            node.config.get("materialized"), node.config.get("execution_mode")
+        )
+        return query_execution_mode(mode or self.config.credentials.execution_mode)
 
     @available
     def drop_materialized_table(self, relation: BaseRelation) -> None:
@@ -920,49 +955,34 @@ class ConfluentAdapter(SQLAdapter):
         return self._catalog_filter_table(table, used_schemas)
 
     @available
-    def insert_fixture(self, fixture_relation: BaseRelation, insert_sql: str, body: str) -> None:
-        """Run a `given` fixture's INSERT (`insert_sql`, which loads `body` into
-        `fixture_relation`), and explain a failure caused by a value for a CONSTRUCTED-type column.
+    def validate_fixture_rows(
+        self, input_relation: BaseRelation, rows: list[dict[str, Any]]
+    ) -> None:
+        """Refuse a `dict` or `csv` fixture's `rows` that supply a value for a CONSTRUCTED-type
+        column of `input_relation`, the live relation the fixture stands in for: no YAML or CSV
+        value can be cast into such a column.
 
-        A fixture is only examined after Flink rejects its INSERT, so a valid fixture is never
-        refused, whatever its format: a `format: sql` fixture may supply an ARRAY value that a
-        YAML row cannot.
+        Called through dbt-core's `validate_fixture_rows` hook, which only fixtures built from rows
+        reach: a `format: sql` fixture is the user's own SQL and is never checked. A column counts
+        as supplied when some row gives it a value other than null. With none supplied, no dry run
+        is made.
 
         Raises:
-            UnsupportedColumnTypeError: naming the column and its type, when the INSERT failed
-                and `body` supplies a value for a constructed-type column.
-            DbtDatabaseError: the INSERT's own failure, when that does not explain it.
+            UnsupportedColumnTypeError: naming the column and its type.
         """
-        try:
-            self.execute(insert_sql, auto_begin=True)
-        except DbtDatabaseError as insert_error:
-            try:
-                self._reject_supplied_constructed_columns(fixture_relation, body)
-            except UnsupportedColumnTypeError as explanation:
-                raise explanation from insert_error
-            except DbtDatabaseError:
-                pass  # the diagnosis itself failed: the INSERT's error is the one to report
-            raise
-
-    def _reject_supplied_constructed_columns(
-        self, fixture_relation: BaseRelation, body: str
-    ) -> None:
-        """Raise UnsupportedColumnTypeError for a constructed-type column of `fixture_relation`
-        that some row of `body` supplies. Skips the dry run when no row supplies any column."""
-        supplied = fixture_supplied_columns(body)
+        supplied = {column for row in rows for column, value in row.items() if value is not None}
         if not supplied:
             return
-        schema = self.connections.dry_run_schema(
-            f"select * from {fixture_relation}", execution_mode="snapshot"
-        )
+        # The profile's mode, like the INSERT that loads the fixture.
+        schema = self.connections.dry_run_schema(f"select * from {input_relation}")
         if schema is not None:
             reject_supplied_constructed_columns(schema.columns, supplied)
 
     @available
     def get_tested_model_columns(
-        self, main_sql: str, expect_columns: list[str]
+        self, main_sql: str, expect_columns: list[str], execution_mode: str | None = None
     ) -> list[ConfluentColumn]:
-        """The tested model's columns, from one snapshot dry run of the unit test's `main_sql`.
+        """The tested model's columns, from one dry run of the unit test's `main_sql`.
 
         Run after the fixture temp tables exist, since `main_sql` reads them. Nothing about the
         deployed model, its alias or its contract is consulted, so the model needn't be built.
@@ -977,7 +997,10 @@ class ConfluentAdapter(SQLAdapter):
                 `expect_columns` column whose type can't be cast to.
             DbtDatabaseError: if the dry run fails, for example on invalid SQL.
         """
-        schema = self.connections.dry_run_schema(main_sql, execution_mode="snapshot")
+        # The mode unit.sql runs `main_sql` in (`execution_mode`; the profile's if None): a model
+        # that only works in streaming mode (a UDF call, for example) can't be planned as a
+        # snapshot.
+        schema = self.connections.dry_run_schema(main_sql, execution_mode=execution_mode)
         if schema is None:
             raise DbtDatabaseError(
                 f"The dry run of the unit test's query reported no columns: {main_sql}"

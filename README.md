@@ -235,6 +235,21 @@ Two caveats worth knowing before changing a materialized table model:
 
 See [Materializations](MATERIALIZATIONS.md) for the full list and details.
 
+### Unit tests
+
+dbt [unit tests](https://docs.getdbt.com/docs/build/unit-tests) run the model's query over your fixture rows and compare the result with your `expect` rows. dbt-confluent runs each one to completion, so its verdict doesn't depend on timing: the fixtures are loaded and bounded, the query ends at the end of the fixture rows, and every result row is read.
+
+- **Execution mode.** The unit test runs in the execution mode its model's materialization uses, whatever the profile's `execution_mode`: `snapshot` for a `table` model, a streaming query for `streaming_table` and `materialized_table`. For any other materialization, the model's `execution_mode` config applies, else the profile's. So a `count(*)` over empty input gives one row of `0` for a `table`, and no row for a `streaming_table`, as when the model runs.
+- **Inputs.** A unit-tested model must read its inputs through `ref` and `source`, so the test can substitute the fixtures. A table it names literally is read for real.
+- **Time limit.** Each statement a unit test runs (every fixture insert, and the test query) must complete within `test_statement_timeout_secs` (default `600`) of your profile. With a limit over 300 seconds, a statement still running at 300 seconds gets a warning naming the unit test. A statement that doesn't complete in time is stopped, and the test errors, naming the statement. Besides a slow statement, a likely cause is a model that reads a table the end bound doesn't cover, such as one with a non-native connector like `faker`.
+- **UDFs.** A model that calls a UDF can take about 45 seconds to start up, which counts against the time limit.
+- **`format: sql` fixtures.** A fixture written as SQL is inserted in `snapshot` mode, whatever the model's materialization, so some features (e.g. UDFs) are not current supported in SQL fixtures. Use literal values instead.
+
+```yaml
+# profiles.yml
+      test_statement_timeout_secs: 1200
+```
+
 ## Known Limitations
 
 - **No schema management**: Flink databases (Kafka clusters) cannot be created or dropped — they are managed in Confluent Cloud.

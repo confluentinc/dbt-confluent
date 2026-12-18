@@ -4,8 +4,9 @@ Contract the implementation follows:
 
     adapter.get_tested_model_columns(main_sql: str, expect_columns: list[str]) -> list[ConfluentColumn]
 
-- Does exactly ONE `connections.dry_run_schema(main_sql, ...)` call, with `main_sql` as the first
-  argument, and reads nothing else: no relation lookup, no tested node, no contract.
+- Does exactly ONE `connections.dry_run_schema(main_sql)` call, passing no execution_mode so the
+  profile's is used, as for the main query, and reads nothing else: no relation lookup, no tested
+  node, no contract.
 - Returns one `ConfluentColumn` per column the dry run reports, in the dry run's order, built
   with `ConfluentColumn.create(name, castable_type(name, type))`. So `.name` is the column name,
   `.quoted` its backtick-quoted name, and `.data_type` the strictly castable type (a valid
@@ -56,13 +57,24 @@ def dry_run_reports(adapter: ConfluentAdapter, columns: list[dict]) -> MagicMock
     return adapter.connections.dry_run_schema
 
 
-def test_dry_runs_main_sql_exactly_once(adapter: ConfluentAdapter) -> None:
+def test_dry_runs_main_sql_exactly_once_in_the_profiles_mode_by_default(
+    adapter: ConfluentAdapter,
+) -> None:
+    """No execution_mode is passed, so dry_run_schema uses the profile's."""
     dry_run = dry_run_reports(adapter, [column("id", {"type": "BIGINT", "nullable": True})])
 
     adapter.get_tested_model_columns(MAIN_SQL, NO_EXPECT_COLUMNS)
 
-    dry_run.assert_called_once()
-    assert dry_run.call_args.args[0] == MAIN_SQL
+    dry_run.assert_called_once_with(MAIN_SQL, execution_mode=None)
+
+
+def test_dry_runs_main_sql_in_the_given_mode(adapter: ConfluentAdapter) -> None:
+    """The unit test passes the mode its main query runs in, so the dry run plans it the same."""
+    dry_run = dry_run_reports(adapter, [column("id", {"type": "BIGINT", "nullable": True})])
+
+    adapter.get_tested_model_columns(MAIN_SQL, NO_EXPECT_COLUMNS, "streaming_query")
+
+    dry_run.assert_called_once_with(MAIN_SQL, execution_mode="streaming_query")
 
 
 def test_returns_every_column_in_order_with_quoted_name_and_castable_type(
@@ -96,7 +108,7 @@ def test_returns_every_column_in_order_with_quoted_name_and_castable_type(
 def test_takes_no_tested_node_or_contract(adapter: ConfluentAdapter) -> None:
     parameters = list(inspect.signature(adapter.get_tested_model_columns).parameters)
 
-    assert parameters == ["main_sql", "expect_columns"]
+    assert parameters == ["main_sql", "expect_columns", "execution_mode"]
 
 
 def test_never_reads_a_relation(adapter: ConfluentAdapter) -> None:

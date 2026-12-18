@@ -1,9 +1,12 @@
+import contextvars
 import dataclasses
 import logging
+import math
 import re
+import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -19,7 +22,7 @@ from confluent_sql.exceptions import (
     StatementNotFoundError,
 )
 from confluent_sql.execution_mode import ExecutionMode
-from confluent_sql.statement import Schema
+from confluent_sql.statement import Phase, Schema
 from dbt_common.events.contextvars import get_node_info
 from dbt_common.events.functions import fire_event
 from dbt_common.exceptions import (
@@ -46,7 +49,13 @@ from dbt.adapters.sql import SQLConnectionManager
 
 from .__version__ import version
 from .naming import sanitize_statement_name, validate_name_prefix
-from .utils import fetch_from_cursor
+from .utils import (
+    TIME_LIMIT_SETTING,
+    StatementTimeLimitExceeded,
+    fetch_from_cursor,
+    read_until_complete,
+    stop_statement_best_effort,
+)
 
 if TYPE_CHECKING:
     import agate
@@ -111,6 +120,9 @@ class ConfluentCredentials(Credentials):
     statement_label: str = "dbt-confluent"
     # Isolates statements and tables in a shared environment.
     name_prefix: str = ""
+    # The wall-clock limit, in seconds, on each statement a unit test runs: every fixture INSERT
+    # and the test query. Reaching it stops the statement and errors the test.
+    test_statement_timeout_secs: int = 600
 
     _ALIASES = {"environment_id": "database", "dbname": "schema"}
 
@@ -192,6 +204,11 @@ class ConfluentCredentials(Credentials):
             validate_name_prefix(self.name_prefix)
         except ValueError as e:
             raise DbtRuntimeError(str(e)) from e
+        if self.test_statement_timeout_secs <= 0:
+            raise DbtRuntimeError(
+                "`test_statement_timeout_secs` must be a positive number of seconds, got "
+                f"{self.test_statement_timeout_secs}"
+            )
         self._validate_inferable()
 
     def _validate_inferable(self) -> None:
@@ -289,6 +306,70 @@ def _explain_connect_failure(e: Exception) -> FailedToConnectError | None:
 _TRANSACTION_CONTROL_SQL = re.compile(r"\s*(?:commit|begin)\s*;?\s*", re.IGNORECASE)
 
 
+# How long a time-limited statement runs before a warning that it is slow, if its limit is longer.
+SLOW_STATEMENT_WARNING_SECS = 300
+
+
+def _warn_slow_statement(limit_secs: float) -> None:
+    node = get_node_info().get("unique_id") or "a unit test"
+    fire_event(
+        AdapterEventWarning(
+            base_msg=f"A statement of {node} has run for {SLOW_STATEMENT_WARNING_SECS:g} s. It "
+            f"will be stopped at the time limit of {limit_secs:g} s (`{TIME_LIMIT_SETTING}`).",
+            node_info=get_node_info(),
+        )
+    )
+
+
+@contextmanager
+def _warn_if_slow(limit_secs: float | None) -> Iterator[None]:
+    """Warn once, while the block is still running, when it has run for
+    SLOW_STATEMENT_WARNING_SECS; only for a time limit longer than that. The warning names the
+    node being run, from dbt's context, which is copied to the timer's thread."""
+    if limit_secs is None or limit_secs <= SLOW_STATEMENT_WARNING_SECS:
+        yield
+        return
+    timer = threading.Timer(
+        SLOW_STATEMENT_WARNING_SECS,
+        contextvars.copy_context().run,
+        args=(_warn_slow_statement, limit_secs),
+    )
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
+class _NoTimeLeftToRetry(Exception):
+    """A retryable failure came too close to the statement's deadline for the retry's backoff,
+    so the retry was given up. The failure it gave up on is the `__cause__`."""
+
+
+def _check_time_left_to_retry(deadline: float | None, backoff: float, error: Exception) -> None:
+    """Raise _NoTimeLeftToRetry if sleeping `backoff` seconds would reach `deadline`."""
+    if deadline is not None and time.monotonic() + backoff >= deadline:
+        raise _NoTimeLeftToRetry() from error
+
+
+def _ran_out_of_time(cursor: Cursor, deadline: float) -> bool:
+    """Whether an `execute` that failed did so by running out of time: `deadline` has passed and
+    the statement, as the driver last saw it, was still on its way to being ready.
+
+    The driver's readiness wait ends no earlier than `deadline` (its timeout is rounded up), so
+    its timing out always passes the first check. The phase tells a timeout from a statement
+    the driver found FAILED or DEGRADED after the deadline, which raises the same type of error.
+    No statement means the submission itself failed.
+    """
+    statement = cursor.statement
+    return (
+        time.monotonic() >= deadline
+        and statement is not None
+        and statement.phase in (Phase.PENDING, Phase.RUNNING)
+    )
+
+
 def _execute_query_with_retry(
     cursor: "confluent_sql.Cursor",
     sql: str,
@@ -300,6 +381,7 @@ def _execute_query_with_retry(
     statement_labels: list[str] | None = None,
     compute_pool_id: str | None = None,
     statement_properties: dict[str, str | int | bool] | None = None,
+    deadline: float | None = None,
 ):
     """Execute the cursor and retry on transient failures.
 
@@ -315,11 +397,23 @@ def _execute_query_with_retry(
 
     statement_properties: if provided (per-model `statement_properties` config),
     passed through to the driver as Flink SET-style statement properties.
+
+    deadline: if provided (a `time.monotonic()` time), it bounds every attempt and the backoffs
+    between them: each attempt's readiness wait in the driver is capped at the time left,
+    rounded up to whole seconds so it never ends before the deadline (the driver's own default
+    otherwise). Running out of it raises an OperationalError, which isn't one this retries. A
+    retryable failure whose backoff would reach the deadline raises _NoTimeLeftToRetry instead
+    of retrying.
     """
+    # The driver's own default for the wait, kept when no limit is given.
+    timeout_kwargs = (
+        {} if deadline is None else {"timeout": max(1, math.ceil(deadline - time.monotonic()))}
+    )
     try:
         cursor.execute(
             sql,
             bindings,
+            **timeout_kwargs,
             statement_name=statement_name,
             statement_labels=statement_labels,
             compute_pool_id=compute_pool_id,
@@ -332,6 +426,7 @@ def _execute_query_with_retry(
 
         backoff = min(attempt * 3, 15)
         retries_left = retry_limit - attempt
+        _check_time_left_to_retry(deadline, backoff, e)
 
         if isinstance(e, ComputePoolExhaustedError):
             fire_event(
@@ -362,6 +457,7 @@ def _execute_query_with_retry(
             statement_name=statement_name,
             compute_pool_id=compute_pool_id,
             statement_properties=statement_properties,
+            deadline=deadline,
         )
     except OperationalError as e:
         # Three transient conditions we wait out by retrying:
@@ -428,6 +524,8 @@ def _execute_query_with_retry(
             )
         if attempt >= limit:
             raise
+        # Like exhausting the budget, giving up leaves the FAILED statement in place.
+        _check_time_left_to_retry(deadline, backoff, e)
 
         # A rejection that reached the FAILED phase leaves the statement in
         # place, still occupying statement_name — without this delete the
@@ -464,6 +562,7 @@ def _execute_query_with_retry(
             statement_name=statement_name,
             compute_pool_id=compute_pool_id,
             statement_properties=statement_properties,
+            deadline=deadline,
         )
 
 
@@ -481,7 +580,21 @@ class ConfluentConnectionManager(SQLConnectionManager):
         return self.get_thread_connection().handle
 
     @classmethod
-    def get_result_from_cursor(cls, cursor: Cursor, limit: int | None) -> "agate.Table":
+    def get_result_from_cursor(
+        cls,
+        cursor: Cursor,
+        limit: int | None,
+        deadline: float | None = None,
+        limit_secs: float | None = None,
+        connection: confluent_sql.Connection | None = None,
+    ) -> "agate.Table":
+        """The cursor's results as an agate table.
+
+        With a `deadline` (a `time.monotonic()` time) the statement is bounded, and every result
+        row is read until it completes, raising StatementTimeLimitExceeded at the deadline
+        (`limit_secs` is the limit, for the error). `connection` is then required, to check the
+        statement's final phase. Otherwise today's polling fetch is used.
+        """
         from dbt_common.clients.agate_helper import table_from_data_flat
 
         data: Iterable[Any] = []
@@ -489,7 +602,14 @@ class ConfluentConnectionManager(SQLConnectionManager):
 
         if cursor.description is not None:
             column_names = [col[0] for col in cursor.description]
-            rows = fetch_from_cursor(cursor, limit)
+            if deadline is None:
+                rows = fetch_from_cursor(cursor, limit)
+            else:
+                if connection is None:
+                    raise DbtRuntimeError(
+                        "Reading a statement to completion needs its connection."
+                    )
+                rows = read_until_complete(connection, cursor, deadline, limit_secs or 0)
             data = cls.process_results(column_names, rows)
 
         return table_from_data_flat(data, column_names)
@@ -505,9 +625,20 @@ class ConfluentConnectionManager(SQLConnectionManager):
         statement_name: str | None = None,
         compute_pool_id: str | None = None,
         statement_properties: dict[str, str | int | bool] | None = None,
+        read_to_completion: bool = False,
+        time_limited: bool = False,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         """This is customized so we can pass execution_mode, hidden, statement_name,
         compute_pool_id and statement_properties down the chain.
+
+        time_limited: the statement gets the profile's `test_statement_timeout_secs`, from now
+        until it has completed (and, with `fetch`, been read): exceeding it stops the statement
+        and raises StatementTimeLimitExceeded. A statement still running after
+        SLOW_STATEMENT_WARNING_SECS, of a longer limit, gets a warning.
+
+        read_to_completion: with `fetch`, reads every row of a bounded statement until the
+        driver reports end of results, instead of polling for a fixed time. Implies
+        `time_limited`, and can't be combined with `limit`.
 
         A bare `commit` / `begin` is not submitted: Flink has no transactions, so, like the no-op
         `begin()` / `commit()`, they do nothing. That makes the `commit;` dbt-core's `run_hooks`
@@ -518,22 +649,38 @@ class ConfluentConnectionManager(SQLConnectionManager):
         if _TRANSACTION_CONTROL_SQL.fullmatch(sql):
             return AdapterResponse(_message="NOOP"), empty_table()
 
+        if read_to_completion and limit is not None:
+            raise DbtRuntimeError("A statement read to completion can't also have a `limit`.")
         sql = self._add_query_comment(sql)
-        _, cursor = self.add_query(
-            sql,
-            auto_begin,
-            execution_mode=execution_mode,
-            statement_name=statement_name,
-            hidden=hidden,
-            compute_pool_id=compute_pool_id,
-            statement_properties=statement_properties,
-        )
-        response = self.get_response(cursor)
-        if fetch:
-            table = self.get_result_from_cursor(cursor, limit)
-        else:
-            cursor.close()
-            table = empty_table()
+        limit_secs: float | None = None
+        deadline: float | None = None
+        if read_to_completion or time_limited:
+            limit_secs = self.get_thread_connection().credentials.test_statement_timeout_secs
+            deadline = time.monotonic() + limit_secs
+        with _warn_if_slow(limit_secs):
+            _, cursor = self.add_query(
+                sql,
+                auto_begin,
+                execution_mode=execution_mode,
+                statement_name=statement_name,
+                hidden=hidden,
+                compute_pool_id=compute_pool_id,
+                statement_properties=statement_properties,
+                deadline=deadline,
+                limit_secs=limit_secs,
+            )
+            response = self.get_response(cursor)
+            if fetch:
+                table = self.get_result_from_cursor(
+                    cursor,
+                    limit,
+                    deadline if read_to_completion else None,
+                    limit_secs,
+                    connection=self.get_thread_handle(),
+                )
+            else:
+                cursor.close()
+                table = empty_table()
         return response, table
 
     def dry_run_schema(
@@ -611,6 +758,8 @@ class ConfluentConnectionManager(SQLConnectionManager):
         statement_name: str | None = None,
         compute_pool_id: str | None = None,
         statement_properties: dict[str, str | int | bool] | None = None,
+        deadline: float | None = None,
+        limit_secs: float | None = None,
     ) -> tuple[Connection, Any]:
         """
         Copied from upstream (in SqlConnectionManager) with handling of cursor's
@@ -626,6 +775,11 @@ class ConfluentConnectionManager(SQLConnectionManager):
 
         statement_properties: if provided (per-model `statement_properties` config),
         passed through to the driver as Flink SET-style statement properties.
+
+        deadline: if provided (a `time.monotonic()` time, with `limit_secs` the limit it came
+        from), the statement must be ready by then, retries and their backoffs included. If it
+        isn't, the statement is stopped and StatementTimeLimitExceeded is raised, without a
+        retry; so it is if a retry's backoff would reach the deadline.
         """
         connection = self.get_thread_connection()
         if auto_begin and connection.transaction_open is False:
@@ -673,18 +827,28 @@ class ConfluentConnectionManager(SQLConnectionManager):
                 statement_name = sanitize_statement_name(f"{prefix}{uuid.uuid4()}")
 
             cursor = connection.handle.cursor(mode=resolved_mode)
-            _execute_query_with_retry(
-                cursor=cursor,
-                sql=sql,
-                bindings=bindings,
-                retryable_exceptions=retryable_exceptions,
-                retry_limit=retry_limit,
-                attempt=1,
-                statement_name=statement_name,
-                statement_labels=labels,
-                compute_pool_id=compute_pool_id,
-                statement_properties=statement_properties,
-            )
+            try:
+                _execute_query_with_retry(
+                    cursor=cursor,
+                    sql=sql,
+                    bindings=bindings,
+                    retryable_exceptions=retryable_exceptions,
+                    retry_limit=retry_limit,
+                    attempt=1,
+                    statement_name=statement_name,
+                    statement_labels=labels,
+                    compute_pool_id=compute_pool_id,
+                    statement_properties=statement_properties,
+                    deadline=deadline,
+                )
+            except _NoTimeLeftToRetry as e:
+                # The attempt that failed left nothing running to stop.
+                raise StatementTimeLimitExceeded(statement_name, limit_secs or 0) from e.__cause__
+            except OperationalError as e:
+                if deadline is None or not _ran_out_of_time(cursor, deadline):
+                    raise
+                stop_statement_best_effort(cursor)
+                raise StatementTimeLimitExceeded(statement_name, limit_secs or 0) from e
 
             result = self.get_response(cursor)
 
@@ -707,6 +871,9 @@ class ConfluentConnectionManager(SQLConnectionManager):
         """
         try:
             yield
+        except StatementTimeLimitExceeded:
+            # Already the error to report: don't wrap it in a DbtRuntimeError.
+            raise
         except StatementNotFoundError as e:
             msg = f"Statement '{e.statement_name}' not found for '{sql}': {e}"
             logger.debug(msg)
