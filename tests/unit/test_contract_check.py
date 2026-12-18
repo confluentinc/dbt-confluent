@@ -71,13 +71,11 @@ def test_fit_contract_columns_keeps_order_and_unmatched_and_inputs():
 class _Connections:
     def __init__(self, schema_columns):
         self.sql = None
-        self._cursor = SimpleNamespace(
-            statement=SimpleNamespace(schema=SimpleNamespace(columns=schema_columns))
-        )
+        self._schema = SimpleNamespace(columns=schema_columns)
 
-    def add_select_query(self, sql):
+    def dry_run_schema(self, sql):
         self.sql = sql
-        return None, self._cursor
+        return self._schema
 
     data_type_code_to_name = staticmethod(ConfluentConnectionManager.data_type_code_to_name)
 
@@ -87,8 +85,8 @@ def _schema_column(name, data):
 
 
 def test_get_column_schema_from_query_adds_lengths():
-    """U3: get_column_schema_from_query passes sql to add_select_query and returns exact (column,
-    dtype, char_size) for all types."""
+    """U3: get_column_schema_from_query dry-runs sql and returns exact (column, dtype, char_size)
+    for all types."""
     connections = _Connections(
         [
             _schema_column("s", {"type": "CHAR", "nullable": False, "length": 3}),

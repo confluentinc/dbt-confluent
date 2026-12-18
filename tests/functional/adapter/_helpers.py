@@ -161,6 +161,18 @@ def assert_drift_error(results, name):
     )
 
 
+def assert_contract_error(results, name):
+    """Assert that a specific result failed dbt's contract check."""
+    result = get_result_by_name(results, name)
+    assert result is not None, f"{name} not found in results"
+    assert result.status.name == "Error", (
+        f"{name} expected status 'Error' but got '{result.status.name}'"
+    )
+    assert "enforced contract that failed" in result.message, (
+        f"{name} error was not a contract error: {result.message}"
+    )
+
+
 def assert_distribution_drift_error(results, name):
     """Assert that a specific result failed with a distribution-drift error.
 

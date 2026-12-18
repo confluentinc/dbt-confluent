@@ -248,14 +248,21 @@ WITH (
                   isn't running current_sql. Schema first, so a column change (which changes the
                   SQL too) keeps its more specific error. Not in --empty or --sample runs: they
                   rewrite each ref()/source() in the compiled SQL, so it can't be compared.
+                  A skipped model also gets dbt's contract check (the build path runs its own),
+                  after the schema check and before the logic check.
        'ignore' — no check, except the restart path still needs a columns-only check (benign
                   options/distribution drift is fine, but a column mismatch would make the
                   re-submitted INSERT fail at Flink, or write NULL into a table column the model
-                  no longer selects). No logic check.
+                  no longer selects). No logic check, and no contract check on a skipped
+                  model: a healthy skip enforces nothing under 'ignore', so a SELECT that has
+                  diverged from the yml is tolerated.
      Validated here, the single place on_schema_drift is consumed. #}
   {% set on_schema_drift = config.get('on_schema_drift', 'fail') %}
   {% if on_schema_drift == 'fail' %}
     {{ check_for_schema_drift(existing_relation, has_select_query) }}
+    {% if not restart %}
+      {{ _assert_select_matches_contract(has_select_query) }}
+    {% endif %}
     {% if inspected and current_sql is not none and not flags.EMPTY and not invocation_args_dict.get('sample') %}
       {% do adapter.check_logic_drift(existing_relation, get_statement_name(), inspected.sql, current_sql) %}
     {% endif %}
@@ -266,6 +273,21 @@ WITH (
   {% else %}
     {% set msg = "Invalid value for on_schema_drift ('%s'). Expected 'ignore' or 'fail'." % on_schema_drift %}
     {% do exceptions.raise_compiler_error(msg) %}
+  {% endif %}
+{% endmacro %}
+
+
+{% macro _assert_select_matches_contract(has_select_query) %}
+  {# dbt's contract check, for a model that is being skipped. A model that is built runs it in its
+     own DDL (see render_contract_columns_and_reproject_sql, and streaming_table.sql, which also
+     runs it on 'restart'). A skipped one builds nothing, and the drift check compares the table
+     with the yml, not the SELECT, so without this a SELECT that no longer returns the yml's
+     columns would pass unnoticed. Only a model built from yml columns has a contract to check;
+     any other model's SELECT is what the drift check compares. Not run under
+     on_schema_drift='ignore', which enforces nothing on a healthy skip. #}
+  {% if has_select_query
+        and (config.get('materialized') == 'streaming_table' or config.get('contract').enforced) %}
+    {% do get_assert_columns_equivalent(sql) %}
   {% endif %}
 {% endmacro %}
 
@@ -316,6 +338,16 @@ WITH (
   {% set drift_metadata = adapter.partition_drift_metadata(
     load_result('get_drift_metadata').table
   ) %}
+  {# A streaming_table, or a table with an enforced contract, is built from the yml columns, so it
+     stores their types rather than the SELECT's (see fitted_type). #}
+  {% set built_from_yml = config.get('materialized') == 'streaming_table'
+                          or config.get('contract').enforced %}
+  {# The SQL that stands for the table's columns in the dry-run. A table built from yml columns is
+     exactly the yml's columns, with the yml's types, whatever the SELECT returns, so it's the yml
+     as `SELECT CAST(NULL AS <data_type>) AS <name>, ...`. Whether the SELECT fits the yml is dbt's
+     contract check's concern. Any other model is its own SELECT. #}
+  {% set columns_sql = get_empty_schema_sql(model['columns'])
+                       if built_from_yml and model['columns'] else sql %}
   {% if has_select_query %}
     {# Dry-run in the mode that evaluates the SELECT when the model is
        built: `table` creates its CTAS in snapshot_ddl (table.sql), so its
@@ -333,7 +365,7 @@ WITH (
     {% set dry_run_columns = adapter.get_columns_from_dry_run(
       existing_relation,
       drift_metadata,
-      sql,
+      columns_sql,
       execution_mode=dry_run_mode,
       compute_pool_id=config.get('compute_pool_id', none)
     ) %}
@@ -361,11 +393,6 @@ WITH (
       {% do adapter.defer_drop(leaked_temp_relation) %}
     {% endif %}
   {% endif %}
-
-  {# A streaming_table, or a table with an enforced contract, is built from the yml columns, so it
-     stores their types rather than the SELECT's (see fitted_type). #}
-  {% set built_from_yml = config.get('materialized') == 'streaming_table'
-                          or config.get('contract').enforced %}
 
   {# `connector` (streaming_source) is rendered into the DDL's WITH clause
      but configured outside `with` — pass it along so a connector change is
