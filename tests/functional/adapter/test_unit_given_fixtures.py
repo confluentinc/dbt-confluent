@@ -138,7 +138,8 @@ from table(tumble(table {{{{ ref('{WATERMARK_SOURCE}') }}}}, descriptor(event_ti
 group by window_start, window_end
 """
 
-# Two rows fall in the 10:00 window; the third advances the watermark past its end.
+# Two rows fall in the 10:00 window, and the third in the 10:02 window. The third row's watermark
+# closes the 10:00 window, and the end of the bounded input closes the 10:02 window.
 WINDOWED_SCHEMA_YML = f"""
 unit_tests:
   - name: test_{WINDOWED_MODEL}
@@ -152,6 +153,7 @@ unit_tests:
     expect:
       rows:
         - {{window_start: '2024-01-01 10:00:00', window_end: '2024-01-01 10:01:00', cnt: 2}}
+        - {{window_start: '2024-01-01 10:02:00', window_end: '2024-01-01 10:03:00', cnt: 1}}
 """
 
 
