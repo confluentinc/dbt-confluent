@@ -11,6 +11,7 @@ BASE = {"environment_id": "env-xyz", "dbname": "my_db"}
 FLINK = {"flink_api_key": "flink-key", "flink_api_secret": "flink-secret"}
 GLOBAL = {"global_api_key": "global-key", "global_api_secret": "global-secret"}
 CLOUD = {"cloud_provider": "aws", "cloud_region": "us-west-1"}
+CLOUD_KEY = {"cloud_api_key": "cloud-key", "cloud_api_secret": "cloud-secret"}
 ENDPOINT = {"endpoint": "https://flink.us-east-2.aws.private.confluent.cloud"}
 
 
@@ -19,7 +20,11 @@ def credentials(**profile) -> ConfluentCredentials:
 
 
 class TestOmissionsAccepted:
-    @pytest.mark.parametrize("auth", [{"auth": "oauth"}, GLOBAL], ids=["oauth", "global_key"])
+    @pytest.mark.parametrize(
+        "auth",
+        [{"auth": "oauth"}, GLOBAL, {**FLINK, **CLOUD_KEY}],
+        ids=["oauth", "global_key", "flink_and_cloud_key"],
+    )
     def test_everything_inferable_may_be_omitted(self, auth):
         creds = credentials(**auth)
 
@@ -59,17 +64,9 @@ class TestOmissionsRejectedUpFront:
         with pytest.raises(DbtRuntimeError, match="`cloud_provider` and `cloud_region`"):
             credentials(**FLINK, organization_id="org-1", **cloud)
 
-    @pytest.mark.parametrize(
-        "scoped",
-        [
-            {"cloud_api_key": "k", "cloud_api_secret": "s"},
-            {"tableflow_api_key": "k", "tableflow_api_secret": "s"},
-        ],
-        ids=["cloud key", "tableflow key"],
-    )
-    def test_scoped_keys_cannot_infer_either(self, scoped):
+    def test_tableflow_key_cannot_infer(self):
         with pytest.raises(DbtRuntimeError, match="`organization_id` is required"):
-            credentials(**scoped, **CLOUD)
+            credentials(tableflow_api_key="k", tableflow_api_secret="s", **CLOUD)
 
     def test_messages_point_at_the_ways_out(self):
         with pytest.raises(DbtRuntimeError) as exc_info:
@@ -77,6 +74,7 @@ class TestOmissionsRejectedUpFront:
 
         assert "auth: oauth" in str(exc_info.value)
         assert "global_api_key" in str(exc_info.value)
+        assert "cloud_api_key" in str(exc_info.value)
 
 
 class TestUniqueField:
