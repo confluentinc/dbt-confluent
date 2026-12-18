@@ -844,6 +844,8 @@ place when possible, and disables and re-enables it when a storage change requir
 If Tableflow is in `FAILED`, the run warns about that state even when there is no configuration
 patch to send.
 
+The config is validated before any DDL runs, so a malformed `tableflow` (`true` or any non-mapping, an unknown key, a missing `table_formats` or `storage`, an invalid format or storage kind) fails before a table is created, and before a `--full-refresh` drops the existing one.
+
 <table>
 <tr><th>Field</th><th>Description</th></tr>
 <tr>

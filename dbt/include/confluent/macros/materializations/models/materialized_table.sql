@@ -3,12 +3,10 @@
      real INFORMATION_SCHEMA round-trip if this schema's relation cache isn't
      already warm) -- none of these validators depend on the relation, so a
      config mistake should fail before any warehouse I/O, not after.
-     `tableflow` isn't validated here: unlike start_mode/distributed_by, it's
-     never baked into this DDL, so a bad value can't doom a --full-refresh
-     recreate -- ensure_tableflow_config validates it for real when it
-     actually applies the config. `lightning_table`, unlike `tableflow`, *is* validated in
-     validate_materialization_config before any DDL: a name the lightning-table API rejects
-     should fail before a table is created under that name. #}
+     `tableflow` and `lightning_table` aren't baked into this DDL, but are validated here too
+     (in validate_materialization_config) before any DDL, so a bad value fails before a table
+     is created under it, or a --full-refresh replaces one. ensure_tableflow_config and
+     ensure_lightning_table_config then apply them, after the table exists. #}
   {% do validate_materialization_config() %}
 
   {# Validates and renders in one step ('' when unset) — must run up here so a

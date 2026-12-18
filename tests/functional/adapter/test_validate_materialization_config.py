@@ -19,6 +19,7 @@ import pytest
 
 from dbt.tests.util import run_dbt
 from tests.functional.adapter._helpers import (
+    assert_tables_absent,
     get_result_by_name,
 )
 from tests.functional.adapter.fixtures import ConfluentFixtures
@@ -62,6 +63,17 @@ OFF_SOUNDING_FEATURE_CONFIGS = {
     "tableflow_empty": "tableflow={}",
 }
 
+# A `tableflow` that can never be valid: validated in full before any DDL (like `lightning_table`),
+# so each fails with no table created. `true` is valid for `lightning_table` but not here.
+INVALID_TABLEFLOW_CONFIGS = {
+    "tf_true": ("tableflow=true", "must be a mapping"),
+    "tf_unknown_key": (
+        "tableflow={'table_formats': 'ICEBERG', 'storage': {'kind': 'Managed'}, 'bogus': 1}",
+        "unknown key",
+    ),
+    "tf_no_storage": ("tableflow={'table_formats': 'ICEBERG'}", "storage"),
+}
+
 MODELS_YML = """
 models:
   - name: bad_config_table
@@ -87,6 +99,10 @@ class TestValidateMaterializationConfig(ConfluentFixtures):
             **{
                 f"off_{name}.sql": f"{{{{ config(materialized='table', {config}) }}}}\nselect 1 as id\n"
                 for name, config in OFF_SOUNDING_FEATURE_CONFIGS.items()
+            },
+            **{
+                f"{name}.sql": f"{{{{ config(materialized='table', {config}) }}}}\nselect 1 as id\n"
+                for name, (config, _) in INVALID_TABLEFLOW_CONFIGS.items()
             },
             "models.yml": MODELS_YML,
         }
@@ -130,3 +146,17 @@ class TestValidateMaterializationConfig(ConfluentFixtures):
         assert "not supported yet" in result.message or "empty mapping" in result.message
         # The real reason, not a credentials error that a Flink-only profile would hit first.
         assert "API key" not in result.message
+
+    @pytest.mark.parametrize("name", sorted(INVALID_TABLEFLOW_CONFIGS))
+    def test_invalid_tableflow_config_is_refused_before_any_ddl(
+        self, project, run_dbt_results, name
+    ):
+        _, expected = INVALID_TABLEFLOW_CONFIGS[name]
+        result = get_result_by_name(run_dbt_results, name)
+        assert result is not None, f"{name} not found in results"
+        assert result.status.name == "Error", (
+            f"Expected status 'Error' but got '{result.status.name}'"
+        )
+        assert expected in result.message
+        # Refused before the table was created, not after (which would leave one behind).
+        assert_tables_absent(project, name)

@@ -271,7 +271,53 @@ class TestRequirePositiveFeatureConfig:
         with pytest.raises(CompilationError, match=rf"'{feature}' is an empty mapping"):
             adapter.require_positive_feature_config(feature, {})
 
-    @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
-    @pytest.mark.parametrize("value", [True, {"description": "d"}, {"table_formats": "ICEBERG"}])
+    @pytest.mark.parametrize(
+        ("feature", "value"),
+        [
+            ("lightning_table", True),
+            ("lightning_table", {"description": "d"}),
+            ("tableflow", {"table_formats": "ICEBERG"}),
+        ],
+    )
     def test_positive_values_pass_through_to_full_validation(self, adapter, feature, value):
+        # Only `false` and `{}` are refused here; whether the rest is *valid* is each feature's
+        # own full validation (`validate_lightning_table_config`, `validate_tableflow_config`).
         adapter.require_positive_feature_config(feature, value)
+
+
+VALID_TABLEFLOW = {"table_formats": "ICEBERG", "storage": {"kind": "Managed"}}
+
+
+class TestValidateTableflowConfig:
+    """`tableflow` is validated in full before any DDL, like `lightning_table`: a bad config
+    fails before a table is created, and before a `--full-refresh` drops the existing one. The
+    check is a pure function of the config, so the adapter here has no connection at all: any
+    attempt to reach the driver would raise `AttributeError`."""
+
+    def test_absent_is_skipped(self, adapter):
+        adapter.validate_tableflow_config(None)
+
+    def test_valid_config_passes(self, adapter):
+        adapter.validate_tableflow_config(VALID_TABLEFLOW)
+        adapter.validate_tableflow_config(
+            {**VALID_TABLEFLOW, "table_formats": ["DELTA", "ICEBERG"]}
+        )
+
+    @pytest.mark.parametrize(
+        ("config", "match"),
+        [
+            (True, "must be a mapping"),  # valid for lightning_table, meaningless for tableflow
+            ("ICEBERG", "must be a mapping"),
+            (1, "must be a mapping"),
+            (["table_formats"], "must be a mapping"),
+            (False, "not supported yet"),
+            ({}, "empty mapping"),
+            ({"bogus": 1, **VALID_TABLEFLOW}, "unknown key"),
+            ({"storage": {"kind": "Managed"}}, "table_formats"),
+            ({"table_formats": "ICEBERG"}, "storage"),
+            ({"table_formats": "PARQUET", "storage": {"kind": "Managed"}}, "table_formats"),
+        ],
+    )
+    def test_invalid_config_is_rejected(self, adapter, config, match):
+        with pytest.raises(CompilationError, match=match):
+            adapter.validate_tableflow_config(config)

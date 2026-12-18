@@ -16,16 +16,19 @@
   {% endfor %}
   {% set materialized = config.get('materialized') %}
   {% do adapter.validate_materialization_config(materialized, observed_config) %}
-  {#- Before any DDL. `tableflow` is only checked for credentials and schema here: the rest of
-      it is validated by ensure_tableflow_config, which runs last, after the table exists.
-      `lightning_table` is validated in full (including the table name and description),
-      since a name the API rejects shouldn't fail only after the table was created.
+  {#- Before any DDL, so a config the API or the parser would reject can't leave a table behind
+      (or, on --full-refresh, replace one) before the run fails. Both features get the profile
+      checks (credentials, database and schema) and their full config validation, a pure
+      function of the config: `tableflow` is parsed into the driver's types, and `lightning_table`
+      is validated including the table name and description. ensure_tableflow_config, which runs
+      last, after the table exists, parses it again to apply it.
       Each is checked only on a materialization that consumes it: on any other, the key got
       past the check above only via ignore_unsupported_config, so it is the user's own. -#}
   {% if execute and config.get('tableflow') is not none and adapter.materialization_consumes(materialized, 'tableflow') %}
     {% do adapter.require_positive_feature_config('tableflow', config.get('tableflow')) %}
     {% do adapter.require_tableflow_credentials() %}
     {% do adapter.require_profile_relation('tableflow', this.database, this.schema) %}
+    {% do adapter.validate_tableflow_config(config.get('tableflow')) %}
   {% endif %}
   {% if execute and config.get('lightning_table') is not none and adapter.materialization_consumes(materialized, 'lightning_table') %}
     {% do adapter.require_positive_feature_config('lightning_table', config.get('lightning_table')) %}
@@ -112,9 +115,10 @@ WITH (
   {# Ensure `relation`'s backing Kafka topic reflects config(tableflow={...}):
      enable it if not already enabled, or warn (v1 does no diffing -- see
      #101) if it's already enabled. No-op if `tableflow` is unset -- that
-     decision, and all the "is this shape valid" work, live entirely in
-     adapter.ensure_tableflow_config; this macro's only job is the `execute`
-     guard, same as every other side-effecting call here. Call this on
+     decision lives entirely in adapter.ensure_tableflow_config (the config was
+     already validated before any DDL, by validate_materialization_config); this
+     macro's only job is the `execute` guard, same as every other side-effecting
+     call here. Call this on
      every run, regardless of whether the relation was just created,
      already existed, or is being restarted -- it doesn't matter which. #}
   {% if execute %}

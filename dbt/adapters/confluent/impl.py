@@ -721,6 +721,16 @@ class ConfluentAdapter(SQLAdapter):
         tableflow.disable_tableflow_topic(handle, relation)
 
     @available
+    def validate_tableflow_config(self, tableflow_config: object) -> None:
+        """Raise `CompilationError` if a set `tableflow` config is malformed. Validation only: it
+        parses the config into the driver's types and makes no driver or network calls, so it
+        runs before any DDL, and a bad config can't leave a table behind (or, on
+        `--full-refresh`, replace one) before the run fails."""
+        if tableflow_config is None:
+            return
+        tableflow.TableflowDesiredState.from_spec(tableflow_config)
+
+    @available
     def validate_lightning_table_config(
         self,
         identifier: str | None,

@@ -38,7 +38,7 @@ class _Config:
         return self._values.get(key, default)
 
 
-def _render_all(materialized, **config):
+def _render_all(materialized, *, only_validate=False, **config):
     """Run validate, both ensures and the pre-drop disable. Returns
     (driver calls made, profile checks run, the CompilationError raised or None)."""
     handle = MagicMock()
@@ -55,14 +55,15 @@ def _render_all(materialized, **config):
         this=SimpleNamespace(database="db", schema="sch", identifier="t"),
         model=SimpleNamespace(description="a description"),
     )
+    steps = "{% do validate_materialization_config() %}"
+    if not only_validate:
+        steps += (
+            "{% do ensure_tableflow_config(rel) %}"
+            "{% do ensure_lightning_table_config(rel) %}"
+            "{% do disable_old_enablements_before_drop(rel) %}"
+        )
     template = env.from_string(
-        HELPERS.read_text()
-        + "{% macro run_all(rel) %}"
-        + "{% do validate_materialization_config() %}"
-        + "{% do ensure_tableflow_config(rel) %}"
-        + "{% do ensure_lightning_table_config(rel) %}"
-        + "{% do disable_old_enablements_before_drop(rel) %}"
-        + "{% endmacro %}"
+        HELPERS.read_text() + "{% macro run_all(rel) %}" + steps + "{% endmacro %}"
     )
     relation = SimpleNamespace(identifier="t", database="db", schema="sch")
     error = None
@@ -102,3 +103,34 @@ def test_lightning_true_still_reaches_the_checks(materialized):
     _, checks_run, error = _render_all(materialized, lightning_table=True)
     assert error is None
     assert "require_lightning_table_credentials" in checks_run
+
+
+VALID_TABLEFLOW = {"table_formats": "ICEBERG", "storage": {"kind": "Managed"}}
+
+
+@pytest.mark.parametrize("materialized", KAFKA_BACKED)
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        (True, "must be a mapping"),
+        ("ICEBERG", "must be a mapping"),
+        ({"bogus": 1, **VALID_TABLEFLOW}, "unknown key"),
+        ({"storage": {"kind": "Managed"}}, "table_formats"),
+    ],
+)
+def test_bad_tableflow_config_fails_in_the_pre_ddl_validation(materialized, value, match):
+    """Not in `ensure_tableflow_config`, which runs after the table exists: the validation macro
+    alone, which every materialization runs before any DDL, must already refuse it."""
+    calls, _, error = _render_all(materialized, only_validate=True, tableflow=value)
+    assert error is not None and match in str(error)
+    assert calls == []
+
+
+@pytest.mark.parametrize("materialized", KAFKA_BACKED)
+def test_valid_tableflow_config_passes_the_pre_ddl_validation(materialized):
+    calls, checks_run, error = _render_all(
+        materialized, only_validate=True, tableflow=VALID_TABLEFLOW
+    )
+    assert error is None
+    assert calls == []
+    assert "require_tableflow_credentials" in checks_run

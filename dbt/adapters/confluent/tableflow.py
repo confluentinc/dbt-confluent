@@ -106,10 +106,12 @@ class TableflowDesiredState:
 
     @classmethod
     def from_spec(cls, tableflow_config: object) -> "TableflowDesiredState":
-        """Validate `tableflow_config` (raising `CompilationError` on anything malformed --
-        this is the only validation `tableflow` gets) and parse it into typed driver objects,
-        once, here -- `create_tableflow_topic`/`compute_tableflow_patch` both take the result
-        directly rather than each re-parsing the raw dict themselves.
+        """Validate `tableflow_config` (raising `CompilationError` on anything malformed) and
+        parse it into typed driver objects -- `create_tableflow_topic`/`compute_tableflow_patch`
+        both take the result directly rather than each re-parsing the raw dict themselves.
+        It's a pure function of the config, so `ConfluentAdapter.validate_tableflow_config`
+        runs it before any DDL, and `reconcile_tableflow_config` runs it again, cheaply, as the
+        guard for callers that skip that.
 
         Typed `object`, not `dict`: this is the boundary where a user's own (untyped,
         YAML-sourced) `tableflow` config first gets checked, so the `isinstance` check right
@@ -231,10 +233,11 @@ def reconcile_tableflow_config(
     if tableflow_config is None:
         return
 
-    # Raises CompilationError on anything malformed -- this is the only validation
-    # `tableflow` gets, so it must run before touching the driver at all (including
-    # the `probe_tableflow_state` GET below), not get masked by a connection/auth
-    # error, and not silently skipped when the relation already exists.
+    # Raises CompilationError on anything malformed. The materializations already ran this
+    # before any DDL (`validate_tableflow_config`); it is repeated here, before touching the
+    # driver at all (including the `probe_tableflow_state` GET below), so a direct caller is
+    # never masked by a connection/auth error, and it's never skipped when the relation
+    # already exists.
     desired = TableflowDesiredState.from_spec(tableflow_config)
     logger.debug("Desired Tableflow state: " + json.dumps(desired.to_spec(), indent=2))
 
