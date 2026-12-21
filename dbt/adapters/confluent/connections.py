@@ -55,6 +55,7 @@ from .utils import (
     fetch_from_cursor,
     read_until_complete,
     stop_statement_best_effort,
+    validate_time_limit_secs,
 )
 
 if TYPE_CHECKING:
@@ -120,8 +121,9 @@ class ConfluentCredentials(Credentials):
     statement_label: str = "dbt-confluent"
     # Isolates statements and tables in a shared environment.
     name_prefix: str = ""
-    # The wall-clock limit, in seconds, on each statement a unit test runs: every fixture INSERT
-    # and the test query. Reaching it stops the statement and errors the test.
+    # The wall-clock limit, in seconds, on each statement a test runs: a unit test's fixture
+    # INSERTs and test query, a data test's query (and failures table). Reaching it stops the
+    # statement and errors the test. A data test can override it with its own config.
     test_statement_timeout_secs: int = 600
 
     _ALIASES = {"environment_id": "database", "dbname": "schema"}
@@ -204,11 +206,7 @@ class ConfluentCredentials(Credentials):
             validate_name_prefix(self.name_prefix)
         except ValueError as e:
             raise DbtRuntimeError(str(e)) from e
-        if self.test_statement_timeout_secs <= 0:
-            raise DbtRuntimeError(
-                "`test_statement_timeout_secs` must be a positive number of seconds, got "
-                f"{self.test_statement_timeout_secs}"
-            )
+        validate_time_limit_secs(self.test_statement_timeout_secs)
         self._validate_inferable()
 
     def _validate_inferable(self) -> None:
@@ -311,7 +309,7 @@ SLOW_STATEMENT_WARNING_SECS = 300
 
 
 def _warn_slow_statement(limit_secs: float) -> None:
-    node = get_node_info().get("unique_id") or "a unit test"
+    node = get_node_info().get("unique_id") or "a test"
     fire_event(
         AdapterEventWarning(
             base_msg=f"A statement of {node} has run for {SLOW_STATEMENT_WARNING_SECS:g} s. It "
@@ -627,6 +625,7 @@ class ConfluentConnectionManager(SQLConnectionManager):
         statement_properties: dict[str, str | int | bool] | None = None,
         read_to_completion: bool = False,
         time_limited: bool = False,
+        time_limit_secs: float | None = None,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         """This is customized so we can pass execution_mode, hidden, statement_name,
         compute_pool_id and statement_properties down the chain.
@@ -640,6 +639,10 @@ class ConfluentConnectionManager(SQLConnectionManager):
         driver reports end of results, instead of polling for a fixed time. Implies
         `time_limited`, and can't be combined with `limit`.
 
+        time_limit_secs: a limit to use instead of the profile's, for this statement. It must be
+        a positive number, and needs `time_limited` or `read_to_completion`, or it would be
+        silently dropped.
+
         A bare `commit` / `begin` is not submitted: Flink has no transactions, so, like the no-op
         `begin()` / `commit()`, they do nothing. That makes the `commit;` dbt-core's `run_hooks`
         emits before `transaction: false` hooks harmless. It is checked before the query comment
@@ -651,11 +654,21 @@ class ConfluentConnectionManager(SQLConnectionManager):
 
         if read_to_completion and limit is not None:
             raise DbtRuntimeError("A statement read to completion can't also have a `limit`.")
+        if time_limit_secs is not None:
+            if not (read_to_completion or time_limited):
+                raise DbtRuntimeError(
+                    f"`{TIME_LIMIT_SETTING}` was given for a statement that isn't time limited."
+                )
+            validate_time_limit_secs(time_limit_secs)
         sql = self._add_query_comment(sql)
         limit_secs: float | None = None
         deadline: float | None = None
         if read_to_completion or time_limited:
-            limit_secs = self.get_thread_connection().credentials.test_statement_timeout_secs
+            limit_secs = (
+                time_limit_secs
+                if time_limit_secs is not None
+                else self.get_thread_connection().credentials.test_statement_timeout_secs
+            )
             deadline = time.monotonic() + limit_secs
         with _warn_if_slow(limit_secs):
             _, cursor = self.add_query(

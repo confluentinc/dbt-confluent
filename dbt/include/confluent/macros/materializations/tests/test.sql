@@ -2,6 +2,11 @@
 
   {% set relations = [] %}
   {% set limit = config.get('limit') %}
+  {# Data tests run in snapshot only, whatever the profile's mode: refuses another
+     `execution_mode` on the test, before any statement. #}
+  {% set test_mode = adapter.get_data_test_execution_mode(config.get('execution_mode')) %}
+  {# This test's own limit, if it sets one, replaces the profile's on each statement below. #}
+  {% set time_limit_secs = config.get('test_statement_timeout_secs') %}
 
   {% set sql_with_limit %}
     {{ get_limit_subquery_sql(sql, limit) }}
@@ -34,7 +39,13 @@
         {% do adapter.drop_relation(old_relation) %}
     {% endif %}
 
-    {% call statement(auto_begin=True) %}
+    {# A snapshot CTAS returns only once it has completed, so the count below reads every failure.
+       A view has nothing to fill: its `select *` runs inside the snapshot main query. #}
+    {% set is_table = store_failures_as == 'table' %}
+    {% call statement(auto_begin=True,
+                      execution_mode='snapshot_ddl' if is_table else none,
+                      time_limited=is_table,
+                      time_limit_secs=time_limit_secs if is_table else none) %}
         {{ get_create_sql(target_relation, sql_with_limit) }}
     {% endcall %}
 
@@ -58,7 +69,11 @@
   {% set warn_if = config.get('warn_if') %}
   {% set error_if = config.get('error_if') %}
 
-  {% call statement('main', fetch_result=True, limit=limit) -%}
+  {# Read to completion: the test is judged only once the statement has COMPLETED, under the
+     time limit. `limit` isn't passed: it is applied inside the SQL, the result is one row, and a
+     statement read to completion refuses a `limit`. #}
+  {% call statement('main', fetch_result=True, execution_mode=test_mode,
+                    read_to_completion=True, time_limit_secs=time_limit_secs) -%}
 
     {# The limit has already been included above, and we do not want to duplicate it again. We also want to be safe for macro overrides treating `limit` as a required parameter. #}
     {{ get_test_sql(main_sql, fail_calc, warn_if, error_if, limit=none)}}

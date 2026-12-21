@@ -241,9 +241,43 @@ dbt [unit tests](https://docs.getdbt.com/docs/build/unit-tests) run the model's 
 
 - **Execution mode.** The unit test runs in the execution mode its model's materialization uses, whatever the profile's `execution_mode`: `snapshot` for a `table` model, a streaming query for `streaming_table` and `materialized_table`. For any other materialization, the model's `execution_mode` config applies, else the profile's. So a `count(*)` over empty input gives one row of `0` for a `table`, and no row for a `streaming_table`, as when the model runs.
 - **Inputs.** A unit-tested model must read its inputs through `ref` and `source`, so the test can substitute the fixtures. A table it names literally is read for real.
-- **Time limit.** Each statement a unit test runs (every fixture insert, and the test query) must complete within `test_statement_timeout_secs` (default `600`) of your profile. With a limit over 300 seconds, a statement still running at 300 seconds gets a warning naming the unit test. A statement that doesn't complete in time is stopped, and the test errors, naming the statement. Besides a slow statement, a likely cause is a model that reads a table the end bound doesn't cover, such as one with a non-native connector like `faker`.
+- **Time limit.** Each statement of a unit test is held to the [test time limit](#test-time-limit); one that doesn't complete in time is stopped and the test errors. Besides a slow statement, a likely cause is a model that reads a table the end bound doesn't cover, such as one with a non-native connector like `faker`.
 - **UDFs.** A model that calls a UDF can take about 45 seconds to start up, which counts against the time limit.
 - **`format: sql` fixtures.** A fixture written as SQL is inserted in `snapshot` mode, whatever the model's materialization, so some features (e.g. UDFs) are not current supported in SQL fixtures. Use literal values instead.
+
+### Data tests
+
+dbt [data tests](https://docs.getdbt.com/docs/build/data-tests) (`not_null`, `unique`, `accepted_values`, singular tests, and so on) are judged only once their query has completed and its result has been read, so a test never passes on bad data because the answer hadn't arrived yet.
+
+- **Snapshot only.** A data test runs as a `snapshot` query whatever the profile's `execution_mode`. Setting another `execution_mode` on a test is an error, not ignored.
+- **No UDFs.** A snapshot query rejects UDFs, so a data test that calls one errors with Confluent's message.
+- **The whole table.** A test reads everything the table holds when it runs, over its whole retained history.
+- **Upstream jobs.** A test judges what is visible when it reads. A `streaming_table`'s output becomes visible only when its job commits, so run tests once upstream jobs have had time to commit (about a minute after a `streaming_table` is created or replaced).
+- **`store_failures`.** The failures table is built to completion before the test counts it.
+- **Time limit.** Each statement of a data test is held to the [test time limit](#test-time-limit). A test can set its own limit with `test_statement_timeout_secs`, in its YAML `config:` or for many tests under `data_tests:` in `dbt_project.yml`:
+
+```yaml
+# schema.yml
+models:
+  - name: orders
+    columns:
+      - name: id
+        data_tests:
+          - not_null:
+              config:
+                test_statement_timeout_secs: 1800
+```
+
+```yaml
+# dbt_project.yml
+data_tests:
+  my_project:
+    +test_statement_timeout_secs: 1800
+```
+
+### Test time limit
+
+Each statement a test runs must complete within `test_statement_timeout_secs` (default `600`) of your profile: a unit test's fixture inserts and its query, a data test's query and its failures table. With a limit over 300 seconds, a statement still running at 300 seconds gets a warning naming the test. A statement that doesn't complete in time is stopped, and the test errors, naming the statement. Only a data test can override the limit, with its own `test_statement_timeout_secs` config (see [Data tests](#data-tests)); a unit test always uses the profile's.
 
 ```yaml
 # profiles.yml

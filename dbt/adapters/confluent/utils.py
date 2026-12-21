@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 from typing import NoReturn
 
@@ -6,7 +7,7 @@ import agate
 from confluent_sql import Connection, Cursor
 from confluent_sql.exceptions import RequestTimeoutError
 from confluent_sql.statement import Phase, Statement
-from dbt_common.exceptions import CompilationError, DbtDatabaseError
+from dbt_common.exceptions import CompilationError, DbtDatabaseError, DbtRuntimeError
 
 logger = logging.getLogger(__name__)
 
@@ -119,17 +120,33 @@ def fetch_from_cursor(
 TIME_LIMIT_SETTING = "test_statement_timeout_secs"
 
 
+def validate_time_limit_secs(value: object) -> float:
+    """`value` as a time limit in seconds, or a DbtRuntimeError if it isn't a positive, finite
+    number. Shared by the profile setting and a test's own `test_statement_timeout_secs` config."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise DbtRuntimeError(
+            f"`{TIME_LIMIT_SETTING}` must be a positive, finite number of seconds, got {value!r}"
+        )
+    return value
+
+
 class StatementTimeLimitExceeded(DbtDatabaseError):
-    """A test statement didn't complete within the profile's time limit and was stopped. A
+    """A test statement didn't complete within its time limit and was stopped. A
     DbtDatabaseError, so dbt reports the test as an error, never as a pass or a failure."""
 
     def __init__(self, statement_name: str | None, limit_secs: float) -> None:
         super().__init__(
             f"Test statement '{statement_name}' did not complete within the time limit of "
             f"{limit_secs:g} s, so it was stopped. Raise the limit with the "
-            f"`{TIME_LIMIT_SETTING}` profile setting if the statement is just slow. Otherwise "
-            "the likely causes are a source the end bound doesn't cover (a table whose "
-            "connector isn't a Confluent-native one, such as `faker`), a table the model names "
+            f"`{TIME_LIMIT_SETTING}` profile setting, or, for a data test, on the test itself, "
+            "if the statement is just slow. Otherwise the likely causes are a large table read "
+            "by a data test, a source the end bound doesn't cover (a table whose connector "
+            "isn't a Confluent-native one, such as `faker`), a table a unit-tested model names "
             "literally instead of through `ref` or `source`, or a UDF's start-up (about 45 s) "
             "on a slow compute pool."
         )
@@ -216,7 +233,16 @@ def read_until_complete(
 
     `deadline` is a `time.monotonic()` time; reaching it stops the statement and raises
     StatementTimeLimitExceeded (`limit_secs` is only named in the error).
+
+    A snapshot statement is waited on until COMPLETED first, and only then read: the driver's
+    snapshot fetch blocks until the results end, which is when the statement completes, and no
+    deadline could interrupt it. Once COMPLETED, the fetch only pages through finished results.
     """
+    if not cursor.is_streaming:
+        wait_until_completed(connection, cursor, deadline, limit_secs, poll_interval)
+        # A request timeout here is raised, not retried: the rows the fetch had taken before it
+        # are lost with the exception, so asking again would judge a partial result.
+        return cursor.fetchall()
     compressor = cursor.changelog_compressor() if cursor.returns_changelog else None
     rows: list = []
     while cursor.may_have_results:
@@ -231,11 +257,6 @@ def read_until_complete(
                 if batch:
                     continue
         except RequestTimeoutError:
-            if not cursor.is_streaming:
-                # A snapshot fetch blocks across pages and has already retried timeouts for a
-                # while before raising. The rows it took from the reader before the timeout
-                # are lost with the exception, so asking again would judge a partial result.
-                raise
             # A streaming fetch makes one page request and leaves the cursor untouched when
             # it times out: one slow page, not a verdict on the statement. Ask again.
             logger.debug("A results request timed out; retrying")
