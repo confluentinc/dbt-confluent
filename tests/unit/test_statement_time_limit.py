@@ -286,6 +286,21 @@ class TestExecuteTimeLimit:
         self.manager.get_result_from_cursor.assert_called_once()
         assert self.manager.get_result_from_cursor.call_args.args[2:] == (deadline, LIMIT_SECS)
 
+    def test_the_read_can_open_another_connection_from_this_threads_credentials(
+        self, mocker: Any
+    ) -> None:
+        # The deadline's stop runs on a thread of its own, where dbt's per-thread connection
+        # isn't there, so the credentials are bound before the read starts.
+        self.execute(fetch=True, read_to_completion=True)
+        connect = mocker.patch("dbt.adapters.confluent.connections.confluent_sql.connect")
+
+        opened = self.manager.get_result_from_cursor.call_args.kwargs["open_connection"]()
+
+        assert opened is connect.return_value
+        credentials = self.manager.get_thread_connection().credentials
+        assert connect.call_args.kwargs["environment_id"] == credentials.database
+        assert connect.call_args.kwargs["compute_pool_id"] == credentials.compute_pool_id
+
     def test_a_time_limited_fetch_without_read_to_completion_uses_the_polling_fetch(self) -> None:
         self.execute(fetch=True, time_limited=True)
 
@@ -304,7 +319,7 @@ class TestExecuteTimeLimit:
 
         assert self.manager.get_result_from_cursor.call_args.args[3] == OVERRIDE_SECS
 
-    @pytest.mark.parametrize("bad", [0, -5, "ten", True])
+    @pytest.mark.parametrize("bad", [0, -5, "ten", True, float("nan"), float("inf")])
     def test_an_invalid_own_limit_raises_before_any_statement_runs(self, bad: Any) -> None:
         manager = manager_with_cursor(MagicMock())
         manager.add_query = MagicMock()  # type: ignore[method-assign]

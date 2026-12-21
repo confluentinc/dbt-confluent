@@ -1,12 +1,13 @@
 import contextvars
 import dataclasses
+import functools
 import logging
 import math
 import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -585,13 +586,15 @@ class ConfluentConnectionManager(SQLConnectionManager):
         deadline: float | None = None,
         limit_secs: float | None = None,
         connection: confluent_sql.Connection | None = None,
+        open_connection: Callable[[], confluent_sql.Connection] | None = None,
     ) -> "agate.Table":
         """The cursor's results as an agate table.
 
         With a `deadline` (a `time.monotonic()` time) the statement is bounded, and every result
         row is read until it completes, raising StatementTimeLimitExceeded at the deadline
         (`limit_secs` is the limit, for the error). `connection` is then required, to check the
-        statement's final phase. Otherwise today's polling fetch is used.
+        statement's final phase, and so is `open_connection`, to stop it at the deadline during a
+        blocking snapshot fetch (see read_until_complete). Otherwise today's polling fetch is used.
         """
         from dbt_common.clients.agate_helper import table_from_data_flat
 
@@ -603,11 +606,14 @@ class ConfluentConnectionManager(SQLConnectionManager):
             if deadline is None:
                 rows = fetch_from_cursor(cursor, limit)
             else:
-                if connection is None:
+                if connection is None or open_connection is None:
                     raise DbtRuntimeError(
-                        "Reading a statement to completion needs its connection."
+                        "Reading a statement to completion needs its connection, and a way to "
+                        "open another."
                     )
-                rows = read_until_complete(connection, cursor, deadline, limit_secs or 0)
+                rows = read_until_complete(
+                    connection, cursor, deadline, limit_secs or 0, open_connection
+                )
             data = cls.process_results(column_names, rows)
 
         return table_from_data_flat(data, column_names)
@@ -690,6 +696,11 @@ class ConfluentConnectionManager(SQLConnectionManager):
                     deadline if read_to_completion else None,
                     limit_secs,
                     connection=self.get_thread_handle(),
+                    # Bound here: dbt's connection is per thread, and the deadline's stop runs on
+                    # a thread of its own.
+                    open_connection=functools.partial(
+                        self.connect, self.get_thread_connection().credentials
+                    ),
                 )
             else:
                 cursor.close()
@@ -902,6 +913,41 @@ class ConfluentConnectionManager(SQLConnectionManager):
             raise DbtRuntimeError(msg) from e
 
     @classmethod
+    def connect(cls, credentials: ConfluentCredentials) -> confluent_sql.Connection:
+        """A new driver connection for `credentials`."""
+        # This is hardcoded here as we don't want this to be customizable
+        user_agent = f"Confluent-dbt/v{version}"
+
+        return confluent_sql.connect(
+            auth=credentials.auth,
+            global_api_key=credentials.global_api_key,
+            global_api_secret=credentials.global_api_secret,
+            flink_api_key=credentials.flink_api_key,
+            flink_api_secret=credentials.flink_api_secret,
+            cloud_api_key=credentials.cloud_api_key,
+            cloud_api_secret=credentials.cloud_api_secret,
+            tableflow_api_key=credentials.tableflow_api_key,
+            tableflow_api_secret=credentials.tableflow_api_secret,
+            database_kafka_cluster_id=credentials.database_kafka_cluster_id,
+            environment_id=credentials.database,
+            compute_pool_id=credentials.compute_pool_id,
+            # "" = omitted: the driver infers it (oauth / Global / cloud key), or rejects it. A supplied
+            # value makes the driver verify the credential can reach that organization.
+            organization_id=credentials.organization_id or "",
+            cloud_provider=credentials.cloud_provider,
+            cloud_region=credentials.cloud_region,
+            endpoint=credentials.endpoint,
+            database=credentials.schema,
+            http_user_agent=user_agent,
+            # INFORMATION_SCHEMA queries (especially the drift check's UNION ALL
+            # queries) routinely take longer than the default 5s timeout on cold
+            # metadata lookups, surfacing as a "read operation timed out". The results
+            # wallclock window must exceed the per-request timeout, or the driver warns
+            # that it leaves no room to retry a timed-out results fetch.
+            timeouts=_TIMEOUTS,
+        )
+
+    @classmethod
     def open(cls, connection):
         """
         Receives a connection object and a Credentials object
@@ -915,37 +961,7 @@ class ConfluentConnectionManager(SQLConnectionManager):
         credentials = connection.credentials
 
         try:
-            # This is hardcoded here as we don't want this to be customizable
-            user_agent = f"Confluent-dbt/v{version}"
-
-            handle = confluent_sql.connect(
-                auth=credentials.auth,
-                global_api_key=credentials.global_api_key,
-                global_api_secret=credentials.global_api_secret,
-                flink_api_key=credentials.flink_api_key,
-                flink_api_secret=credentials.flink_api_secret,
-                cloud_api_key=credentials.cloud_api_key,
-                cloud_api_secret=credentials.cloud_api_secret,
-                tableflow_api_key=credentials.tableflow_api_key,
-                tableflow_api_secret=credentials.tableflow_api_secret,
-                database_kafka_cluster_id=credentials.database_kafka_cluster_id,
-                environment_id=credentials.database,
-                compute_pool_id=credentials.compute_pool_id,
-                # "" = omitted: the driver infers it (oauth / Global / cloud key), or rejects it. A supplied
-                # value makes the driver verify the credential can reach that organization.
-                organization_id=credentials.organization_id or "",
-                cloud_provider=credentials.cloud_provider,
-                cloud_region=credentials.cloud_region,
-                endpoint=credentials.endpoint,
-                database=credentials.schema,
-                http_user_agent=user_agent,
-                # INFORMATION_SCHEMA queries (especially the drift check's UNION ALL
-                # queries) routinely take longer than the default 5s timeout on cold
-                # metadata lookups, surfacing as a "read operation timed out". The results
-                # wallclock window must exceed the per-request timeout, or the driver warns
-                # that it leaves no room to retry a timed-out results fetch.
-                timeouts=_TIMEOUTS,
-            )
+            handle = cls.connect(credentials)
             connection.state = "open"
             connection.handle = handle
             return connection
