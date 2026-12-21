@@ -2,6 +2,9 @@
 connection — helper functions, class methods, and pure logic.
 """
 
+from unittest.mock import MagicMock
+
+import agate
 import pytest
 from dbt_common.contracts.constraints import ConstraintType, ModelLevelConstraint
 from dbt_common.exceptions import CompilationError, DbtDatabaseError
@@ -219,3 +222,41 @@ class TestParseUnitTestCtes:
         extra_ctes = [{"sql": "no_as_keyword_here"}]
         with pytest.raises(ValueError, match="Fixture CTE has no `as \\(`"):
             adapter.parse_unit_test_ctes(extra_ctes, "SELECT 1")
+
+
+# ---------------------------------------------------------------------------
+# rename_relation (clones a view, since Flink can't rename one)
+# ---------------------------------------------------------------------------
+
+
+class TestRenameRelation:
+    FROM_NAME = "old_view"
+    TO_NAME = "new_view"
+
+    def _adapter_showing(self, ddl: str):
+        adapter = _adapter()
+        adapter.cache_renamed = MagicMock()
+        show_create = agate.Table([[ddl]], column_names=["ddl"], column_types=[agate.Text()])
+        adapter.execute = MagicMock(side_effect=[(None, show_create), (None, None), (None, None)])
+        return adapter
+
+    def test_recreates_the_view_under_the_new_name_then_drops_the_old_one(self):
+        from_rel = ConfluentRelation.create(
+            database="env-1", schema="cluster-a", identifier=self.FROM_NAME, type="view"
+        )
+        to_rel = ConfluentRelation.create(
+            database="env-1", schema="cluster-a", identifier=self.TO_NAME, type="view"
+        )
+        adapter = self._adapter_showing(f"CREATE VIEW {from_rel.make_confluent_fqn()} AS SELECT 1")
+
+        adapter.rename_relation(from_rel, to_rel)
+
+        sqls = [c.args[0] for c in adapter.execute.call_args_list]
+        assert sqls[1] == f"CREATE VIEW {to_rel.make_confluent_fqn()} AS SELECT 1"
+        assert sqls[2] == f"DROP VIEW {from_rel.make_confluent_fqn()}"
+        adapter.cache_renamed.assert_called_once_with(from_rel, to_rel)
+
+    def test_refuses_anything_but_a_view(self):
+        table = relation(self.FROM_NAME)
+        with pytest.raises(DbtDatabaseError, match="only supported in views"):
+            _adapter().rename_relation(table, relation(self.TO_NAME))
