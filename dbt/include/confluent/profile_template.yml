@@ -14,8 +14,9 @@ prompts:
   dbname:
     hint: "Database name"
   # Credentials come first: what can be inferred from the Kafka cluster named by `dbname`
-  # (the organization, cloud provider and region) depends on them. Only a Global API key or
-  # OAuth can infer; a Flink-region key can't, so it is asked for them outright.
+  # (the organization, cloud provider and region) depends on them. Only a Global API key,
+  # OAuth or a Cloud resource management key (`cloud_api_key`, set by hand) can infer; a
+  # Flink-region key can't, so it is asked for them outright.
   _choose_api_credentials:
     "Use a Global API key (works against every Confluent Cloud route)":
       global_api_key:

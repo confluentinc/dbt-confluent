@@ -34,6 +34,7 @@ class TestAllConfluentConfigKeys:
             "statement_properties",
             "start_mode",
             "tableflow",
+            "lightning_table",
             "language",
             "artifact_id",
             "path",
@@ -69,6 +70,10 @@ class TestValidateMaterializationConfig:
             ("table", {"compute_pool_id": "lfcp-1"}),
             ("table", {"tableflow": {"formats": "ICEBERG", "storage": {"kind": "Managed"}}}),
             ("view", {"statement_name": "custom"}),
+            ("table", {"lightning_table": True}),
+            ("streaming_source", {"lightning_table": True}),
+            ("streaming_table", {"lightning_table": {"description": "d"}}),
+            ("materialized_table", {"lightning_table": True}),
             ("streaming_source", {"connector": "faker", "with": {"a": "b"}}),
             (
                 "streaming_source",
@@ -111,6 +116,7 @@ class TestValidateMaterializationConfig:
             ("materialized_table", {"connector": "faker"}),
             ("view", {"tableflow": {"formats": "ICEBERG", "storage": {"kind": "Managed"}}}),
             ("function", {"tableflow": {"formats": "ICEBERG", "storage": {"kind": "Managed"}}}),
+            ("view", {"lightning_table": True}),
             ("function", {"statement_properties": {"x": "y"}}),
             ("function", {"distributed_by": {"columns": ["id"]}}),
             ("table", {"artifact_id": "cfa-abc123"}),
@@ -130,6 +136,7 @@ class TestValidateMaterializationConfig:
             "connector_on_materialized_table",
             "tableflow_on_view",
             "tableflow_on_function",
+            "lightning_table_on_view",
             "statement_properties_on_function",
             "distributed_by_on_function",
             "artifact_id_on_table",
@@ -216,3 +223,101 @@ class TestValidateMaterializationConfig:
                 materialization,
                 {"statement_name": "custom", "compute_pool_id": "lfcp-1"},
             )
+
+
+class TestMaterializationConsumes:
+    """Gates the `tableflow` / `lightning_table` pre-DDL checks in the
+    `validate_materialization_config()` macro, so a key opted out with
+    `ignore_unsupported_config` on a materialization that doesn't consume it
+    (e.g. `view`) is left to the user's own macros, not validated as ours."""
+
+    @pytest.mark.parametrize("key", ["tableflow", "lightning_table"])
+    def test_kafka_backed_materializations_consume_feature_keys(self, adapter, key):
+        for materialization in (
+            "table",
+            "streaming_source",
+            "streaming_table",
+            "materialized_table",
+        ):
+            assert adapter.materialization_consumes(materialization, key)
+
+    @pytest.mark.parametrize("key", ["tableflow", "lightning_table"])
+    @pytest.mark.parametrize("materialization", ["view", "function"])
+    def test_topicless_materializations_do_not(self, adapter, materialization, key):
+        assert not adapter.materialization_consumes(materialization, key)
+
+    def test_unknown_materialization_is_assumed_to_consume(self, adapter):
+        # validate_materialization_config doesn't police these either; keep the checks on.
+        assert adapter.materialization_consumes("my_custom_materialization", "lightning_table")
+
+
+class TestRequirePositiveFeatureConfig:
+    """The pre-DDL check in helpers.sql's `validate_materialization_config()`. dbt can only turn
+    `tableflow` / `lightning_table` on (turning them off is not supported yet, and `false` is
+    reserved for that), so a config is either absent or a positive block. Anything that reads as
+    "off" is rejected here, before any credential check or DDL."""
+
+    @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
+    def test_false_is_reserved(self, adapter, feature):
+        with pytest.raises(
+            CompilationError, match=rf"'{feature}=false' is not supported yet"
+        ) as e:
+            adapter.require_positive_feature_config(feature, False)
+        assert "reserved for turning" in str(e.value)
+        assert f"remove `{feature}`" in str(e.value)
+
+    @pytest.mark.parametrize("feature", ["tableflow", "lightning_table"])
+    def test_empty_mapping_is_rejected(self, adapter, feature):
+        with pytest.raises(CompilationError, match=rf"'{feature}' is an empty mapping"):
+            adapter.require_positive_feature_config(feature, {})
+
+    @pytest.mark.parametrize(
+        ("feature", "value"),
+        [
+            ("lightning_table", True),
+            ("lightning_table", {"description": "d"}),
+            ("tableflow", {"table_formats": "ICEBERG"}),
+        ],
+    )
+    def test_positive_values_pass_through_to_full_validation(self, adapter, feature, value):
+        # Only `false` and `{}` are refused here; whether the rest is *valid* is each feature's
+        # own full validation (`validate_lightning_table_config`, `validate_tableflow_config`).
+        adapter.require_positive_feature_config(feature, value)
+
+
+VALID_TABLEFLOW = {"table_formats": "ICEBERG", "storage": {"kind": "Managed"}}
+
+
+class TestValidateTableflowConfig:
+    """`tableflow` is validated in full before any DDL, like `lightning_table`: a bad config
+    fails before a table is created, and before a `--full-refresh` drops the existing one. The
+    check is a pure function of the config, so the adapter here has no connection at all: any
+    attempt to reach the driver would raise `AttributeError`."""
+
+    def test_absent_is_skipped(self, adapter):
+        adapter.validate_tableflow_config(None)
+
+    def test_valid_config_passes(self, adapter):
+        adapter.validate_tableflow_config(VALID_TABLEFLOW)
+        adapter.validate_tableflow_config(
+            {**VALID_TABLEFLOW, "table_formats": ["DELTA", "ICEBERG"]}
+        )
+
+    @pytest.mark.parametrize(
+        ("config", "match"),
+        [
+            (True, "must be a mapping"),  # valid for lightning_table, meaningless for tableflow
+            ("ICEBERG", "must be a mapping"),
+            (1, "must be a mapping"),
+            (["table_formats"], "must be a mapping"),
+            (False, "not supported yet"),
+            ({}, "empty mapping"),
+            ({"bogus": 1, **VALID_TABLEFLOW}, "unknown key"),
+            ({"storage": {"kind": "Managed"}}, "table_formats"),
+            ({"table_formats": "ICEBERG"}, "storage"),
+            ({"table_formats": "PARQUET", "storage": {"kind": "Managed"}}, "table_formats"),
+        ],
+    )
+    def test_invalid_config_is_rejected(self, adapter, config, match):
+        with pytest.raises(CompilationError, match=match):
+            adapter.validate_tableflow_config(config)

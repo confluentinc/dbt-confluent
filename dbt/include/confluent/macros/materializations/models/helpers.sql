@@ -14,9 +14,29 @@
       {% do observed_config.update({key: value}) %}
     {% endif %}
   {% endfor %}
-  {% do adapter.validate_materialization_config(config.get('materialized'), observed_config) %}
-  {#- Before any DDL: ensure_tableflow_config runs last, after the table exists. -#}
-  {% if execute and config.get('tableflow') %}{% do adapter.require_tableflow_credentials() %}{% do adapter.require_tableflow_schema(this.schema) %}{% endif %}
+  {% set materialized = config.get('materialized') %}
+  {% do adapter.validate_materialization_config(materialized, observed_config) %}
+  {#- Before any DDL, so a config the API or the parser would reject can't leave a table behind
+      (or, on --full-refresh, replace one) before the run fails. Both features get the profile
+      checks (credentials, database and schema) and their full config validation, a pure
+      function of the config: `tableflow` is parsed into the driver's types, and `lightning_table`
+      is validated including the table name and description. ensure_tableflow_config, which runs
+      last, after the table exists, parses it again to apply it.
+      Each is checked only on a materialization that consumes it: on any other, the key got
+      past the check above only via ignore_unsupported_config, so it is the user's own. -#}
+  {% if execute and config.get('tableflow') is not none and adapter.materialization_consumes(materialized, 'tableflow') %}
+    {% do adapter.require_positive_feature_config('tableflow', config.get('tableflow')) %}
+    {% do adapter.require_tableflow_credentials() %}
+    {% do adapter.require_profile_relation('tableflow', this.database, this.schema) %}
+    {% do adapter.validate_tableflow_config(config.get('tableflow')) %}
+  {% endif %}
+  {% if execute and config.get('lightning_table') is not none and adapter.materialization_consumes(materialized, 'lightning_table') %}
+    {% do adapter.require_positive_feature_config('lightning_table', config.get('lightning_table')) %}
+    {% do adapter.require_lightning_table_credentials() %}
+    {% do adapter.require_lightning_table_scope() %}
+    {% do adapter.require_profile_relation('lightning_table', this.database, this.schema) %}
+    {% do adapter.validate_lightning_table_config(this.identifier, config.get('lightning_table'), model.description) %}
+  {% endif %}
 {% endmacro %}
 
 
@@ -95,9 +115,10 @@ WITH (
   {# Ensure `relation`'s backing Kafka topic reflects config(tableflow={...}):
      enable it if not already enabled, or warn (v1 does no diffing -- see
      #101) if it's already enabled. No-op if `tableflow` is unset -- that
-     decision, and all the "is this shape valid" work, live entirely in
-     adapter.ensure_tableflow_config; this macro's only job is the `execute`
-     guard, same as every other side-effecting call here. Call this on
+     decision lives entirely in adapter.ensure_tableflow_config (the config was
+     already validated before any DDL, by validate_materialization_config); this
+     macro's only job is the `execute` guard, same as every other side-effecting
+     call here. Call this on
      every run, regardless of whether the relation was just created,
      already existed, or is being restarted -- it doesn't matter which. #}
   {% if execute %}
@@ -106,26 +127,41 @@ WITH (
 {% endmacro %}
 
 
-{% macro disable_old_tableflow_before_drop(relation) %}
-  {# Before dropping `relation` for a --full-refresh: if the model's
-     *current* config sets `tableflow`, check whether Tableflow is already
-     enabled on the relation about to be dropped, and disable it first so
-     the drop doesn't race an active materialization (confluent_sql's own
-     recommendation) -- clearing the way for the upcoming recreate to
-     enable a fresh one from a clean slate.
+{% macro ensure_lightning_table_config(relation) %}
+  {# Ensure `relation`'s backing Kafka topic reflects
+     config(lightning_table=...): enable it if absent, update its description
+     if that differs. No-op if `lightning_table` is unset. The config was
+     already validated before any DDL (validate_materialization_config); like
+     ensure_tableflow_config, call this on every run. #}
+  {% if execute %}
+    {% do adapter.ensure_lightning_table_config(relation, config.get('lightning_table'), model.description) %}
+  {% endif %}
+{% endmacro %}
 
-     Deliberately gated on the current config, not on live state alone:
-     checking live state for every drop (including drops on models that
-     have never configured `tableflow`) would require every profile to
-     supply Tableflow-capable credentials just to run --full-refresh at
-     all. If the *new* model doesn't configure `tableflow`, we don't touch
-     Tableflow here -- an old, no-longer-configured Tableflow topic on the
-     relation being dropped is left as-is (same "we only ever touch what's
-     configured" rule `ensure_tableflow_config` follows) and may end up
-     racing the drop; see MATERIALIZATIONS.md's Tableflow section for the
-     accepted trade-off. #}
-  {% if execute and config.get('tableflow') %}
+
+{% macro disable_old_enablements_before_drop(relation) %}
+  {# Before dropping `relation` for a --full-refresh: if the model's
+     *current* config sets `tableflow` and/or `lightning_table`, check whether
+     that feature is already enabled on the relation about to be dropped, and
+     disable it first so the drop doesn't race an active materialization
+     (confluent_sql's own recommendation) -- clearing the way for the upcoming
+     recreate to enable a fresh one from a clean slate.
+
+     Deliberately gated on the current config, per feature, not on live state
+     alone: checking live state for every drop (including drops on models that
+     have never configured the feature) would require every profile to supply
+     capable credentials just to run --full-refresh at all. If the *new* model
+     doesn't configure a feature, we don't touch it here -- an old,
+     no-longer-configured Tableflow topic or lightning table on the relation
+     being dropped is left as-is (same "we only ever touch what's configured"
+     rule `ensure_tableflow_config` and `ensure_lightning_table_config`
+     follow) and may end up racing the drop; see "Turning Tableflow off" and
+     "Turning a lightning table off" in MATERIALIZATIONS.md. #}
+  {% if execute and config.get('tableflow') is not none %}
     {% do adapter.disable_tableflow_if_enabled(relation) %}
+  {% endif %}
+  {% if execute and config.get('lightning_table') is not none %}
+    {% do adapter.disable_lightning_table_if_enabled(relation) %}
   {% endif %}
 {% endmacro %}
 
@@ -195,7 +231,7 @@ WITH (
        caller can recreate from scratch. #}
     {{ delete_statement_if_exists(get_statement_name()) }}
     {{ delete_statement_if_exists(get_statement_name('-ddl')) }}
-    {{ disable_old_tableflow_before_drop(existing_relation) }}
+    {{ disable_old_enablements_before_drop(existing_relation) }}
     {{ drop_relation_if_exists(existing_relation) }}
   {% else %}
     {# Fresh build, but orphaned Flink statements may linger if the table was

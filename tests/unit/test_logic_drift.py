@@ -151,7 +151,7 @@ def _render_decide_action(
     env.globals["return"] = _raise_return
     # Macros from other files that the _prepare_create path calls.
     stubs = (
-        "{% macro disable_old_tableflow_before_drop(relation) %}{% endmacro %}\n"
+        "{% macro disable_old_enablements_before_drop(relation) %}{% endmacro %}\n"
         "{% macro drop_relation_if_exists(relation) %}{% endmacro %}\n"
     )
     module = env.from_string(stubs + MACRO_FILE.read_text()).make_module(vars=env.globals)
