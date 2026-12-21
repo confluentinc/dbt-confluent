@@ -44,7 +44,11 @@ from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
 from .option_values import option_values_match
 from .statement_sql import same_sql
-from .utils import fetch_from_cursor, require_positive_feature_config
+from .utils import (
+    fetch_from_cursor,
+    require_positive_feature_config,
+    validate_time_limit_secs,
+)
 
 logger = AdapterLogger("Confluent")
 
@@ -478,6 +482,15 @@ class ConfluentAdapter(SQLAdapter):
         """The execution mode a data test runs in: always `snapshot`. See
         `execution_mode.data_test_execution_mode`."""
         return data_test_execution_mode(execution_mode)
+
+    @available
+    def get_data_test_time_limit_secs(self, time_limit_secs: object) -> float | None:
+        """A data test's own `test_statement_timeout_secs`, or None to use the profile's. Raises
+        a DbtRuntimeError if it isn't a positive, finite number of seconds: the materialization
+        calls this before any statement, so a bad limit doesn't first drop stored failures."""
+        if time_limit_secs is None:
+            return None
+        return validate_time_limit_secs(time_limit_secs)
 
     @available
     def drop_materialized_table(self, relation: BaseRelation) -> None:

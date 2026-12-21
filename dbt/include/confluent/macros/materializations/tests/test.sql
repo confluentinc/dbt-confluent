@@ -5,8 +5,9 @@
   {# Data tests run in snapshot only, whatever the profile's mode: refuses another
      `execution_mode` on the test, before any statement. #}
   {% set test_mode = adapter.get_data_test_execution_mode(config.get('execution_mode')) %}
-  {# This test's own limit, if it sets one, replaces the profile's on each statement below. #}
-  {% set time_limit_secs = config.get('test_statement_timeout_secs') %}
+  {# This test's own limit, if it sets one, replaces the profile's on each statement below.
+     Refuses an invalid one before any statement, as stored failures are dropped below. #}
+  {% set time_limit_secs = adapter.get_data_test_time_limit_secs(config.get('test_statement_timeout_secs')) %}
 
   {% set sql_with_limit %}
     {{ get_limit_subquery_sql(sql, limit) }}

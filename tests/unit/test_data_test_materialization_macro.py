@@ -12,6 +12,9 @@ from unittest.mock import MagicMock
 
 import jinja2
 import pytest
+from dbt_common.exceptions import DbtRuntimeError
+
+from dbt.adapters.confluent.impl import ConfluentAdapter
 
 MACROS = Path(__file__).parents[2] / "dbt/include/confluent/macros"
 TEST_SQL = MACROS / "materializations/tests/test.sql"
@@ -65,14 +68,25 @@ class TestGetTestSql:
         assert "limit 7 ) dbt_internal_test" in render_test_sql(limit=7)
 
 
-def render_test_materialization(
-    configs: dict[str, Any] | None = None, store_failures: bool = False
-) -> MagicMock:
-    """Render the `test` materialization and return the mocked adapter."""
+def mock_adapter() -> MagicMock:
+    """An adapter whose statements and catalog are mocked, but whose time-limit check is real."""
     adapter = MagicMock()
     adapter.get_data_test_execution_mode.return_value = "snapshot"
+    adapter.get_data_test_time_limit_secs.side_effect = lambda value: (
+        ConfluentAdapter.get_data_test_time_limit_secs(adapter, value)
+    )
     adapter.get_relation.return_value = None
     adapter.execute.return_value = (MagicMock(), MagicMock())
+    return adapter
+
+
+def render_test_materialization(
+    configs: dict[str, Any] | None = None,
+    store_failures: bool = False,
+    adapter: MagicMock | None = None,
+) -> MagicMock:
+    """Render the `test` materialization and return the mocked adapter."""
+    adapter = adapter or mock_adapter()
     all_configs = {"fail_calc": "count(*)", "warn_if": "!=0", "error_if": "!=0"}
     all_configs.update(configs or {})
 
@@ -159,3 +173,20 @@ class TestTestMaterialization:
         adapter = render_test_materialization(store_failures=store_failures)
 
         assert all(c.kwargs["time_limit_secs"] is None for c in adapter.execute.call_args_list)
+
+    @pytest.mark.parametrize("invalid_limit", [0, -5, float("inf"), "90", True])
+    def test_an_invalid_test_limit_is_refused_before_stored_failures_are_dropped(
+        self, invalid_limit: object
+    ) -> None:
+        adapter = mock_adapter()
+        adapter.get_relation.return_value = "my_test"  # failures stored by an earlier run
+
+        with pytest.raises(DbtRuntimeError, match="test_statement_timeout_secs"):
+            render_test_materialization(
+                {"test_statement_timeout_secs": invalid_limit},
+                store_failures=True,
+                adapter=adapter,
+            )
+
+        adapter.drop_relation.assert_not_called()
+        adapter.execute.assert_not_called()
