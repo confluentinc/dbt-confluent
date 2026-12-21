@@ -304,7 +304,7 @@ class TestExecuteTimeLimit:
 
         assert self.manager.get_result_from_cursor.call_args.args[3] == OVERRIDE_SECS
 
-    @pytest.mark.parametrize("bad", [0, -5, "ten", True])
+    @pytest.mark.parametrize("bad", [0, -5, "ten", True, float("nan"), float("inf")])
     def test_an_invalid_own_limit_raises_before_any_statement_runs(self, bad: Any) -> None:
         manager = manager_with_cursor(MagicMock())
         manager.add_query = MagicMock()  # type: ignore[method-assign]
