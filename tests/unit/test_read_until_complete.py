@@ -2,6 +2,7 @@
 
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -26,8 +27,14 @@ LIMIT_SECS = 30
 STATEMENT_NAME = "dbt-unit-1"
 
 
-def never_opened() -> Any:
-    raise AssertionError("no other connection should be opened")
+@pytest.fixture
+def unused_opener() -> Iterator[MagicMock]:
+    """An opener for stop_at_deadline's own connection that must never be called. Checked here,
+    after the read has ended and its timer is joined: an exception raised in the timer thread is
+    swallowed, so an opener that raised would never fail the test."""
+    opener = MagicMock()
+    yield opener
+    opener.assert_not_called()
 
 
 @pytest.fixture(autouse=True)
@@ -80,12 +87,16 @@ def append_only_cursor(batches: list[Any], mocker: Any) -> MagicMock:
 
 class TestReadUntilComplete:
     def test_reads_rows_arriving_over_several_polls(
-        self, completed_connection: MagicMock, mocker: Any, no_sleep: MagicMock
+        self,
+        completed_connection: MagicMock,
+        mocker: Any,
+        no_sleep: MagicMock,
+        unused_opener: MagicMock,
     ) -> None:
         cursor = append_only_cursor([[(1,)], [], [(2,), (3,)]], mocker)
 
         assert read_until_complete(
-            completed_connection, cursor, NEVER, LIMIT_SECS, never_opened
+            completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener
         ) == [
             (1,),
             (2,),
@@ -95,28 +106,28 @@ class TestReadUntilComplete:
         assert no_sleep.call_count == 1
 
     def test_returns_nothing_at_an_immediate_end_of_results(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = append_only_cursor([], mocker)
 
         assert (
-            read_until_complete(completed_connection, cursor, NEVER, LIMIT_SECS, never_opened)
+            read_until_complete(completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener)
             == []
         )
         cursor.fetchmany.assert_not_called()
 
     def test_retries_a_request_timeout_in_streaming(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = append_only_cursor([RequestTimeoutError("slow page"), [(1,)]], mocker)
         cursor.is_streaming = True
 
         assert read_until_complete(
-            completed_connection, cursor, NEVER, LIMIT_SECS, never_opened
+            completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener
         ) == [(1,)]
 
     def test_raises_a_request_timeout_in_snapshot(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         # A snapshot fetch that times out has lost the rows it had already taken, so a retry
         # would judge a partial result.
@@ -124,10 +135,10 @@ class TestReadUntilComplete:
         cursor.is_streaming = False
 
         with pytest.raises(RequestTimeoutError):
-            read_until_complete(completed_connection, cursor, NEVER, LIMIT_SECS, never_opened)
+            read_until_complete(completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener)
 
     def test_changelog_result_is_the_final_snapshot(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = mocker.MagicMock()
         cursor.returns_changelog = True
@@ -137,12 +148,12 @@ class TestReadUntilComplete:
         type(cursor).may_have_results = property(lambda self: next(flags))
 
         assert read_until_complete(
-            completed_connection, cursor, NEVER, LIMIT_SECS, never_opened
+            completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener
         ) == [("a", 2)]
         cursor.fetchmany.assert_not_called()
 
     def test_changelog_rows_that_arrive_with_the_end_of_results_are_kept(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = mocker.MagicMock()
         cursor.returns_changelog = True
@@ -150,11 +161,11 @@ class TestReadUntilComplete:
         type(cursor).may_have_results = property(lambda self: False)
 
         assert read_until_complete(
-            completed_connection, cursor, NEVER, LIMIT_SECS, never_opened
+            completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener
         ) == [("a", 1)]
 
     def test_the_deadline_stops_the_statement_and_raises_the_time_limit_error(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = mocker.MagicMock()
         cursor.returns_changelog = False
@@ -167,7 +178,7 @@ class TestReadUntilComplete:
                 cursor,
                 deadline=0.0,
                 limit_secs=LIMIT_SECS,
-                open_connection=never_opened,
+                open_connection=unused_opener,
             )
 
         cursor.stop_statement.assert_called_once_with(wait_for_stopped=False)
@@ -184,37 +195,39 @@ class TestReadUntilComplete:
 class TestStatementMustComplete:
     """After end of results, the rows are judged only once the statement is COMPLETED."""
 
-    def test_waits_for_a_running_statement_to_complete(self, mocker: Any) -> None:
+    def test_waits_for_a_running_statement_to_complete(
+        self, mocker: Any, unused_opener: MagicMock
+    ) -> None:
         connection = connection_reporting([Phase.RUNNING, Phase.COMPLETED])
         cursor = append_only_cursor([[(1,)]], mocker)
 
-        assert read_until_complete(connection, cursor, NEVER, LIMIT_SECS, never_opened) == [(1,)]
+        assert read_until_complete(connection, cursor, NEVER, LIMIT_SECS, unused_opener) == [(1,)]
         assert connection.get_statement.call_count == 2
 
     @pytest.mark.parametrize("phase", [Phase.STOPPED, Phase.FAILED])
     def test_a_statement_that_ended_otherwise_is_an_error_not_a_verdict(
-        self, phase: Phase, mocker: Any
+        self, phase: Phase, mocker: Any, unused_opener: MagicMock
     ) -> None:
         detail = "Statement was stopped by the system"
         connection = connection_reporting([phase], detail=detail)
         cursor = append_only_cursor([[(1,)]], mocker)
 
         with pytest.raises(StatementDidNotComplete) as excinfo:
-            read_until_complete(connection, cursor, NEVER, LIMIT_SECS, never_opened)
+            read_until_complete(connection, cursor, NEVER, LIMIT_SECS, unused_opener)
 
         message = str(excinfo.value)
         assert STATEMENT_NAME in message
         assert phase.value in message
         assert detail in message
 
-    def test_retries_a_status_request_timeout(self, mocker: Any) -> None:
+    def test_retries_a_status_request_timeout(self, mocker: Any, unused_opener: MagicMock) -> None:
         connection = connection_reporting([RequestTimeoutError("slow status"), Phase.COMPLETED])
         cursor = append_only_cursor([[(1,)]], mocker)
 
-        assert read_until_complete(connection, cursor, NEVER, LIMIT_SECS, never_opened) == [(1,)]
+        assert read_until_complete(connection, cursor, NEVER, LIMIT_SECS, unused_opener) == [(1,)]
 
     def test_a_statement_still_running_at_the_deadline_is_stopped_and_times_out(
-        self, mocker: Any
+        self, mocker: Any, unused_opener: MagicMock
     ) -> None:
         connection = connection_reporting([Phase.RUNNING])
         cursor = append_only_cursor([], mocker)
@@ -225,7 +238,7 @@ class TestStatementMustComplete:
                 cursor,
                 deadline=0.0,
                 limit_secs=LIMIT_SECS,
-                open_connection=never_opened,
+                open_connection=unused_opener,
             )
 
         cursor.stop_statement.assert_called_once_with(wait_for_stopped=False)
@@ -266,9 +279,13 @@ class TestStopAtDeadline:
         other.stop_statement.assert_called_once_with(STATEMENT_NAME, wait_for_stopped=False)
         other.close.assert_called_once()
 
-    def test_opens_no_connection_if_the_block_ends_before_the_deadline(self, mocker: Any) -> None:
-        with stop_at_deadline(snapshot_cursor(mocker), NEVER, never_opened):
+    def test_opens_no_connection_if_the_block_ends_before_the_deadline(
+        self, mocker: Any, unused_opener: MagicMock
+    ) -> None:
+        with stop_at_deadline(snapshot_cursor(mocker), NEVER, unused_opener):
             pass
+
+        unused_opener.assert_not_called()
 
     def test_a_failing_stop_is_swallowed(self, mocker: Any) -> None:
         tried = threading.Event()
@@ -308,23 +325,24 @@ class TestSnapshotReadStopsAtTheDeadline:
         other.stop_statement.assert_called_once_with(STATEMENT_NAME, wait_for_stopped=False)
 
     def test_reads_rows_as_they_arrive_and_opens_no_connection_within_the_limit(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = append_only_cursor([[(1,)]], mocker)
         cursor.is_streaming = False
 
         assert read_until_complete(
-            completed_connection, cursor, NEVER, LIMIT_SECS, never_opened
+            completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener
         ) == [(1,)]
+        unused_opener.assert_not_called()
 
     def test_a_driver_error_before_the_deadline_is_raised_as_it_is(
-        self, completed_connection: MagicMock, mocker: Any
+        self, completed_connection: MagicMock, mocker: Any, unused_opener: MagicMock
     ) -> None:
         cursor = append_only_cursor([OperationalError("broken"), [(1,)]], mocker)
         cursor.is_streaming = False
 
         with pytest.raises(OperationalError, match="broken"):
-            read_until_complete(completed_connection, cursor, NEVER, LIMIT_SECS, never_opened)
+            read_until_complete(completed_connection, cursor, NEVER, LIMIT_SECS, unused_opener)
 
     def test_a_statement_found_stopped_after_the_deadline_is_a_time_limit_error(
         self, mocker: Any
