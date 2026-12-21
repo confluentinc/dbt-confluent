@@ -22,6 +22,8 @@ from tests.unit._helpers import make_credentials
 LIMIT_SECS = 42
 # The backoff before the first retry of a compute-pool exhaustion or a 409.
 FIRST_BACKOFF_SECS = 3
+# A statement's own limit, in place of the profile's.
+OVERRIDE_SECS = 7
 
 
 class FakeClock:
@@ -284,10 +286,52 @@ class TestExecuteTimeLimit:
         self.manager.get_result_from_cursor.assert_called_once()
         assert self.manager.get_result_from_cursor.call_args.args[2:] == (deadline, LIMIT_SECS)
 
+    def test_the_read_can_open_another_connection_from_this_threads_credentials(
+        self, mocker: Any
+    ) -> None:
+        # The deadline's stop runs on a thread of its own, where dbt's per-thread connection
+        # isn't there, so the credentials are bound before the read starts.
+        self.execute(fetch=True, read_to_completion=True)
+        connect = mocker.patch("dbt.adapters.confluent.connections.confluent_sql.connect")
+
+        opened = self.manager.get_result_from_cursor.call_args.kwargs["open_connection"]()
+
+        assert opened is connect.return_value
+        credentials = self.manager.get_thread_connection().credentials
+        assert connect.call_args.kwargs["environment_id"] == credentials.database
+        assert connect.call_args.kwargs["compute_pool_id"] == credentials.compute_pool_id
+
     def test_a_time_limited_fetch_without_read_to_completion_uses_the_polling_fetch(self) -> None:
         self.execute(fetch=True, time_limited=True)
 
         assert self.manager.get_result_from_cursor.call_args.args[2] is None
+
+    @pytest.mark.parametrize("flag", ["time_limited", "read_to_completion"])
+    def test_a_statements_own_limit_replaces_the_profiles(self, flag: str) -> None:
+        add_query = self.execute(time_limit_secs=OVERRIDE_SECS, **{flag: True})
+
+        assert add_query.call_args.kwargs["limit_secs"] == OVERRIDE_SECS
+        deadline = add_query.call_args.kwargs["deadline"]
+        assert time.monotonic() < deadline <= time.monotonic() + OVERRIDE_SECS
+
+    def test_the_own_limit_is_the_one_read_against(self) -> None:
+        self.execute(fetch=True, read_to_completion=True, time_limit_secs=OVERRIDE_SECS)
+
+        assert self.manager.get_result_from_cursor.call_args.args[3] == OVERRIDE_SECS
+
+    @pytest.mark.parametrize("bad", [0, -5, "ten", True, float("nan"), float("inf")])
+    def test_an_invalid_own_limit_raises_before_any_statement_runs(self, bad: Any) -> None:
+        manager = manager_with_cursor(MagicMock())
+        manager.add_query = MagicMock()  # type: ignore[method-assign]
+
+        with pytest.raises(DbtRuntimeError, match="test_statement_timeout_secs"):
+            manager.execute("SELECT 1", time_limited=True, time_limit_secs=bad)
+
+        manager.add_query.assert_not_called()
+
+    def test_an_own_limit_without_a_time_limited_statement_raises(self) -> None:
+        with pytest.raises(DbtRuntimeError, match="isn't time limited"):
+            self.execute(time_limit_secs=OVERRIDE_SECS)
 
     def test_read_to_completion_cant_have_a_limit(self) -> None:
         with pytest.raises(DbtRuntimeError, match="limit"):
@@ -298,3 +342,10 @@ def test_the_limit_setting_defaults_to_600_seconds_and_must_be_positive() -> Non
     assert make_credentials().test_statement_timeout_secs == 600
     with pytest.raises(DbtRuntimeError, match="test_statement_timeout_secs"):
         make_credentials(test_statement_timeout_secs=0)
+
+
+def test_the_time_limit_error_names_both_places_to_raise_the_limit() -> None:
+    message = str(StatementTimeLimitExceeded("stmt", LIMIT_SECS))
+
+    assert "`test_statement_timeout_secs` profile setting" in message
+    assert "data test" in message
