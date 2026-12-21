@@ -86,3 +86,10 @@ def test_execute_warns_while_a_time_limited_statement_runs(warnings: Warnings) -
     manager.execute("SELECT 1", time_limited=True)
 
     assert len(warnings.fired) == 1
+
+
+def test_a_warning_without_a_node_says_a_test_not_a_unit_test(warnings: Warnings) -> None:
+    with _warn_if_slow(LIMIT_SECS):
+        assert warnings.first.wait(SETTLE_SECS)
+
+    assert warnings.fired[0].base_msg.startswith("A statement of a test ")
