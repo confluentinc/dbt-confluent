@@ -35,12 +35,20 @@ from .catalog import query_catalog_rows
 from .column_types import castable_type, reject_supplied_constructed_columns
 from .cte import ParsedUnitTestCtes, parse_unit_test_ctes
 from .dry_run_types import FIXED_LENGTH_FITS, MAX_LENGTH, display_type, fitted_type
-from .execution_mode import query_execution_mode, select_query_execution_mode
+from .execution_mode import (
+    data_test_execution_mode,
+    query_execution_mode,
+    select_query_execution_mode,
+)
 from .function_artifacts_repo import FunctionArtifactsRepo
 from .naming import sanitize_statement_name
 from .option_values import option_values_match
 from .statement_sql import same_sql
-from .utils import fetch_from_cursor, require_positive_feature_config
+from .utils import (
+    fetch_from_cursor,
+    require_positive_feature_config,
+    validate_time_limit_secs,
+)
 
 logger = AdapterLogger("Confluent")
 
@@ -418,6 +426,7 @@ class ConfluentAdapter(SQLAdapter):
         statement_properties: dict[str, str | int | bool] | None = None,
         read_to_completion: bool = False,
         time_limited: bool = False,
+        time_limit_secs: float | None = None,
     ) -> tuple[AdapterResponse, "agate.Table"]:
         return self.connections.execute(
             sql=sql,
@@ -431,6 +440,7 @@ class ConfluentAdapter(SQLAdapter):
             statement_properties=statement_properties,
             read_to_completion=read_to_completion,
             time_limited=time_limited,
+            time_limit_secs=time_limit_secs,
         )
 
     @available
@@ -466,6 +476,21 @@ class ConfluentAdapter(SQLAdapter):
             node.config.get("materialized"), node.config.get("execution_mode")
         )
         return query_execution_mode(mode or self.config.credentials.execution_mode)
+
+    @available
+    def get_data_test_execution_mode(self, execution_mode: str | None) -> str:
+        """The execution mode a data test runs in: always `snapshot`. See
+        `execution_mode.data_test_execution_mode`."""
+        return data_test_execution_mode(execution_mode)
+
+    @available
+    def get_data_test_time_limit_secs(self, time_limit_secs: object) -> float | None:
+        """A data test's own `test_statement_timeout_secs`, or None to use the profile's. Raises
+        a DbtRuntimeError if it isn't a positive, finite number of seconds: the materialization
+        calls this before any statement, so a bad limit doesn't first drop stored failures."""
+        if time_limit_secs is None:
+            return None
+        return validate_time_limit_secs(time_limit_secs)
 
     @available
     def drop_materialized_table(self, relation: BaseRelation) -> None:
