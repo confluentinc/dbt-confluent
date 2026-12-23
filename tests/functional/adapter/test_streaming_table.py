@@ -572,46 +572,12 @@ models:
 """
 
 # by_name_table_ignore's yml drops tag. Its SELECT and its table still have it.
-BY_NAME_MODELS_YML_TAG_DROPPED = """
-models:
-  - name: by_name_table
-    columns:
-      - name: order_id
-        data_type: bigint
-      - name: id_str
-        data_type: string
-      - name: tag
-        data_type: string
-  - name: by_name_table_ignore
-    columns:
-      - name: order_id
-        data_type: bigint
-      - name: id_str
-        data_type: string
-  - name: by_name_quoted
-    columns:
-      - name: order_id
-        data_type: bigint
-      - name: id_str
-        data_type: string
-      - name: Order
-        data_type: string
-        quote: true
-  - name: by_name_upsert
-    columns:
-      - name: order_id
-        data_type: bigint
-        constraints:
-          - type: not_null
-          - type: primary_key
-            expression: "not enforced"
-      - name: id_str
-        data_type: string
-      - name: tag
-        data_type: string
-      - name: cnt
-        data_type: bigint
-"""
+DROPPED_COLUMN = "tag"
+COLUMN_REMOVED_MESSAGE = f"column removed: '{DROPPED_COLUMN}'"
+BY_NAME_MODELS_YML_TAG_DROPPED = BY_NAME_MODELS_YML.replace(
+    f"      - name: {DROPPED_COLUMN}\n        data_type: string\n  - name: by_name_quoted",
+    "  - name: by_name_quoted",
+)
 
 
 class TestInsertWritesByName:
@@ -714,10 +680,9 @@ class TestInsertWritesByName:
             write_file(BY_NAME_MODELS_YML, *yml_path)
 
     def test_restart_fails_when_yml_drops_a_selected_column(self, project):
-        """The yml drops tag, but the SELECT and the table still have it, so the drift check
-        (SELECT vs table) passes, even its columns-only form under 'ignore'. An INSERT naming only
-        the yml columns would fill tag with NULL, so dbt's contract check, which now runs on
-        restart too, fails the model instead."""
+        """The yml drops tag, but the table still has it, so the drift check (the yml's columns vs
+        the table), even its columns-only form under 'ignore', reports it before the INSERT is
+        re-submitted. An INSERT naming only the yml columns would fill tag with NULL."""
         yml_path = (project.project_root, "models", "models.yml")
         self._delete_inserts(project)
         write_file(BY_NAME_MODELS_YML_TAG_DROPPED, *yml_path)
@@ -726,7 +691,8 @@ class TestInsertWritesByName:
             result = get_result_by_name(results, "by_name_table_ignore")
             assert result is not None, "by_name_table_ignore not found in results"
             assert result.status.name == "Error", result.message
-            assert "enforced contract that failed" in result.message, result.message
+            assert "schema drift detected" in result.message.lower(), result.message
+            assert COLUMN_REMOVED_MESSAGE in result.message, result.message
         finally:
             write_file(BY_NAME_MODELS_YML, *yml_path)
 
