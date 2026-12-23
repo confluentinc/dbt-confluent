@@ -16,11 +16,14 @@
 
   -- `BEGIN` happens here. Every phase runs on the skip path too, so hooks fire
   -- whether or not the model was rebuilt. Both pre phases come before
-  -- decide_action, which drops the existing relation on --full-refresh, so a
+  -- prepare_action, which drops the existing relation on --full-refresh, so a
   -- pre-hook can still see what is about to be replaced:
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 
-  {% set action = decide_action(existing_relation) %}
+  {% set plan = plan_action(existing_relation) %}
+  {{ enforce_checks(plan, existing_relation) }}
+  {{ prepare_action(plan.action, existing_relation) }}
+  {% set action = plan.action %}
 
   {% if action == 'skip' %}
     {# dbt requires a 'main' statement result even when skipping #}
